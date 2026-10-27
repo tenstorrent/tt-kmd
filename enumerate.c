@@ -504,6 +504,9 @@ static void tenstorrent_pci_remove(struct pci_dev *dev)
 	wake_up_interruptible_all(&tt_dev->chardev_excl_waitqueue);
 	wake_up_interruptible(&tt_dev->resource_lock_waitqueue);
 
+	// Likewise, poll() waiters must observe detached and report EPOLLHUP.
+	wake_up_interruptible(&tt_dev->event_waitqueue);
+
 	// Unpublish.  This must follow the detach: telemetry is re-probed by the
 	// reset ioctl, which could otherwise bring it back after its cleanup.
 	// Telemetry goes before the chardev because its sysfs groups hang off

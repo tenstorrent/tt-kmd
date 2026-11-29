@@ -1210,7 +1210,7 @@ static int admit_chardev_open(struct tenstorrent_device *tt_dev, struct chardev_
 			// TODO: Replace the ad-hoc device validity checks with a
 			// single predicate
 			// (https://github.com/tenstorrent/tt-kmd/issues/280).
-			if (!power_aware && tt_dev->fw_ready) {
+			if (power_policy && !power_aware && tt_dev->fw_ready) {
 				ret = tenstorrent_update_power_state_locked(tt_dev);
 				if (ret < 0)
 					dev_warn(&tt_dev->pdev->dev, "Failed to set initial power state: %d\n", ret);

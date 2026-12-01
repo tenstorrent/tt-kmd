@@ -20,6 +20,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
+#include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
@@ -116,6 +117,13 @@ static_assert(BH_DMA_LIST_SIZE <= TENSTORRENT_DMA_WINDOW_SIZE);
 // TAG_FW_ACTIVE_CONFIG_0 bit: firmware uses only HDMA channel 0, keeps its
 // PF_DEPTH fixed, and leaves channel 1 to the host.
 #define FW_ACTIVE_CONFIG_0_HDMA_HOST_CHANNEL_1 BIT(3)
+
+// Evaluation branch only, not for upstream: run DMA on firmware that doesn't
+// set the capability bit, by setting channel 0's PF_DEPTH from the driver.
+#define HDMA_STOCK_FW_PF_DEPTH	7
+static bool dma_stock_fw = true;
+module_param(dma_stock_fw, bool, 0444);
+MODULE_PARM_DESC(dma_stock_fw, "Run DMA on firmware without HDMA host channel support (evaluation only)");
 
 struct bh_dma_request {
 	struct list_head node;		// In bh_dma.queue
@@ -251,8 +259,22 @@ void bh_dma_enable(struct blackhole_device *bh)
 	}
 
 	if (blackhole_read_fw_active_config(bh, &active_config) != 0 ||
-	    !(active_config & FW_ACTIVE_CONFIG_0_HDMA_HOST_CHANNEL_1))
-		return;
+	    !(active_config & FW_ACTIVE_CONFIG_0_HDMA_HOST_CHANNEL_1)) {
+		u32 qos;
+
+		if (!dma_stock_fw)
+			return;
+
+		// Evaluation only. Firmware without the capability keeps its DMA
+		// messages (0x9B/0x9C) on channel 0 and leaves PF_DEPTH at its
+		// reset value, so set the depth firmware would. Don't send those
+		// messages while this driver is loaded.
+		qos = ioread32(bh->bar2_mapping + HDMA_RDCH0_QOS);
+		qos &= ~HDMA_QOS_PF_DEPTH;
+		qos |= FIELD_PREP(HDMA_QOS_PF_DEPTH, HDMA_STOCK_FW_PF_DEPTH);
+		iowrite32(qos, bh->bar2_mapping + HDMA_RDCH0_QOS);
+		dev_warn(dev, "DMA on firmware without HDMA host channel support (evaluation only)\n");
+	}
 
 	// Channel 1 has prefetch entries only if two channels' worth fit.
 	pf_depth = FIELD_GET(HDMA_QOS_PF_DEPTH, ioread32(bh->bar2_mapping + HDMA_RDCH0_QOS));

@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -170,26 +171,39 @@ int Unmap(int fd, std::uint64_t dma_address)
     tenstorrent_unmap_peer_bar unmap{};
     unmap.argsz = sizeof(unmap);
     unmap.dma_address = dma_address;
+    unmap.size = page_size();
 
     errno = 0;
     return ioctl(fd, TENSTORRENT_IOCTL_UNMAP_PEER_BAR, &unmap);
 }
 
-bool Allocate2M(int fd, std::vector<std::uint32_t> &ids)
+// Allocates every free 2M window on fd. Closing fd gives them back.
+std::vector<std::uint32_t> AllocateAll2M(int fd)
+{
+    std::vector<std::uint32_t> ids;
+    tenstorrent_allocate_tlb alloc{};
+    alloc.in.size = TWO_MEG;
+    while (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_TLB, &alloc) == 0)
+        ids.push_back(alloc.out.id);
+    return ids;
+}
+
+bool Contains(const std::vector<std::uint32_t> &ids, std::uint32_t id)
+{
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+// Allocates a 2M window on owner_fd and holds it for fd through a mapping. Blackhole only, where 2M window id sits
+// at id * 2M in BAR0.
+std::uint32_t AllocateAndHold(int fd, int owner_fd, std::uint64_t *dma_address)
 {
     tenstorrent_allocate_tlb alloc{};
     alloc.in.size = TWO_MEG;
-    if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_TLB, &alloc) != 0)
-        return false;
-    ids.push_back(alloc.out.id);
-    return true;
-}
-
-void Free(int fd, std::uint32_t id)
-{
-    tenstorrent_free_tlb free_tlb{};
-    free_tlb.in.id = id;
-    ioctl(fd, TENSTORRENT_IOCTL_FREE_TLB, &free_tlb);
+    if (ioctl(owner_fd, TENSTORRENT_IOCTL_ALLOCATE_TLB, &alloc) != 0)
+        THROW_TEST_FAILURE("Could not allocate a 2M TLB window on the peer.");
+    if (MapHeld(fd, owner_fd, alloc.out.id * TWO_MEG, dma_address) != 0)
+        THROW_TEST_FAILURE("MAP_PEER_BAR failed to hold a window the peer owns.");
+    return alloc.out.id;
 }
 
 // A held window must belong to peer_fd: holding is refused for a range no window of peer_fd covers.
@@ -207,55 +221,55 @@ void VerifyUnmapRejectsUnknownAddress(const EnumeratedDevice &d1)
 {
     DevFd fd1(d1.path);
 
-    if (Unmap(fd1.get(), 0) != -1 || errno != EINVAL)
+    if (Unmap(fd1.get(), 0) != -1 || errno != ENOENT)
         THROW_TEST_FAILURE("UNMAP_PEER_BAR accepted an address this fd never mapped.");
 }
 
-// Observed through the pool: with every 2M window of the peer allocated, a held window freed by its owner must not
-// become allocatable again until the mapping is removed. Blackhole only, where 2M window id sits at id * 2M in BAR0.
+// A held window freed by its owner stays out of the pool until the mapping is removed, and is removed only once.
 void VerifyHeldWindowSurvivesFree(const EnumeratedDevice &d1, const EnumeratedDevice &d2)
 {
     DevFd fd1(d1.path);
     DevFd fd2(d2.path);
 
-    std::vector<std::uint32_t> ids;
-    while (Allocate2M(fd2.get(), ids)) {
-    }
-    if (ids.empty())
-        THROW_TEST_FAILURE("Could not allocate any 2M TLB window on the peer.");
-
-    auto free_all = [&]() {
-        for (std::uint32_t id : ids)
-            Free(fd2.get(), id);
-    };
-
-    const std::uint32_t held_id = ids.back();
-    ids.pop_back();
-
     std::uint64_t dma_address = 0;
-    if (MapHeld(fd1.get(), fd2.get(), held_id * TWO_MEG, &dma_address) != 0) {
-        Free(fd2.get(), held_id);
-        free_all();
-        THROW_TEST_FAILURE("MAP_PEER_BAR failed to hold a window the peer owns.");
-    }
-    Free(fd2.get(), held_id);
+    const std::uint32_t held_id = AllocateAndHold(fd1.get(), fd2.get(), &dma_address);
 
-    if (Allocate2M(fd2.get(), ids)) {
-        free_all();
+    tenstorrent_free_tlb free_tlb{};
+    free_tlb.in.id = held_id;
+    if (ioctl(fd2.get(), TENSTORRENT_IOCTL_FREE_TLB, &free_tlb) != 0)
+        THROW_TEST_FAILURE("FREE_TLB failed on a held window.");
+
+    if (Contains(AllocateAll2M(DevFd(d2.path).get()), held_id))
         THROW_TEST_FAILURE("Held window returned to the pool after FREE_TLB.");
-    }
 
-    if (Unmap(fd1.get(), dma_address) != 0) {
-        free_all();
+    if (Unmap(fd1.get(), dma_address) != 0)
         THROW_TEST_FAILURE("UNMAP_PEER_BAR failed on a live mapping.");
-    }
+    if (Unmap(fd1.get(), dma_address) != -1 || errno != ENOENT)
+        THROW_TEST_FAILURE("UNMAP_PEER_BAR removed the same mapping twice.");
 
-    if (!Allocate2M(fd2.get(), ids)) {
-        free_all();
+    if (!Contains(AllocateAll2M(DevFd(d2.path).get()), held_id))
         THROW_TEST_FAILURE("Window not reusable after UNMAP_PEER_BAR.");
+}
+
+// The crash case: the owner's fd closes first, with no FREE_TLB, and the window stays held until the mapping's fd
+// closes too.
+void VerifyHeldWindowSurvivesOwnerClose(const EnumeratedDevice &d1, const EnumeratedDevice &d2)
+{
+    std::uint32_t held_id = 0;
+    {
+        DevFd fd1(d1.path);
+        {
+            DevFd owner(d2.path);
+            std::uint64_t dma_address = 0;
+            held_id = AllocateAndHold(fd1.get(), owner.get(), &dma_address);
+        }
+
+        if (Contains(AllocateAll2M(DevFd(d2.path).get()), held_id))
+            THROW_TEST_FAILURE("Held window returned to the pool when its owner's fd closed.");
     }
 
-    free_all();
+    if (!Contains(AllocateAll2M(DevFd(d2.path).get()), held_id))
+        THROW_TEST_FAILURE("Window not reusable after the mapping's fd closed.");
 }
 
 }
@@ -278,6 +292,9 @@ void TestMapPeerBar(const EnumeratedDevice &d1, const EnumeratedDevice &d2)
         VerifyHoldRequiresOwnedWindow(d1, d2);
         VerifyUnmapRejectsUnknownAddress(d1);
         if (d2.type == Blackhole)
+        {
             VerifyHeldWindowSurvivesFree(d1, d2);
+            VerifyHeldWindowSurvivesOwnerClose(d1, d2);
+        }
     }
 }

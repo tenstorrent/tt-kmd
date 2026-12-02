@@ -950,7 +950,8 @@ long ioctl_unpin_pages(struct chardev_private *priv,
 // Takes an export reference on the TLB window owned by peer_priv that contains
 // [offset, offset + length) of BAR bar, the same reference a dma-buf export
 // takes, so the window cannot return to the pool while it is mapped. Returns
-// the window id, or -EPERM if no window of peer_priv contains the range.
+// the window id, -EPERM if no window of peer_priv contains the range, or
+// -EINVAL if the peer has no TLB windows to describe.
 static int hold_peer_tlb(struct chardev_private *peer_priv, u32 bar, u64 offset, u64 length)
 {
 	struct tenstorrent_device *peer_dev = peer_priv->device;
@@ -969,6 +970,7 @@ static int hold_peer_tlb(struct chardev_private *peer_priv, u32 bar, u64 offset,
 		if (offset >= desc.bar_offset && offset + length <= desc.bar_offset + desc.size) {
 			get_device(&peer_dev->dev);
 			tenstorrent_tlb_export_get(peer_dev, id);
+			atomic_inc(&peer_dev->peer_tlb_holds);
 			ret = id;
 			break;
 		}
@@ -983,6 +985,7 @@ static void release_peer_tlb(struct tenstorrent_device *peer_dev, int held_tlb)
 	if (held_tlb < 0)
 		return;
 
+	atomic_dec(&peer_dev->peer_tlb_holds);
 	tenstorrent_tlb_export_put(peer_dev, held_tlb);
 	put_device(&peer_dev->dev);
 }
@@ -1128,7 +1131,7 @@ long ioctl_unmap_peer_bar(struct chardev_private *priv,
 {
 	struct tenstorrent_unmap_peer_bar in = {0};
 	struct peer_resource_mapping *peer_mapping;
-	long ret = -EINVAL;
+	long ret = -ENOENT;
 
 	if (copy_from_user(&in, arg, sizeof(in)) != 0)
 		return -EFAULT;
@@ -1136,9 +1139,11 @@ long ioctl_unmap_peer_bar(struct chardev_private *priv,
 	if (in.argsz != sizeof(in) || in.flags != 0)
 		return -EINVAL;
 
+	// Without a translating IOMMU, mappings of the same peer offset share an
+	// address, so the size tells them apart.
 	mutex_lock(&priv->mutex);
 	list_for_each_entry(peer_mapping, &priv->peer_mappings, list) {
-		if (peer_mapping->mapped_address == in.dma_address) {
+		if (peer_mapping->mapped_address == in.dma_address && peer_mapping->size == in.size) {
 			release_peer_mapping(priv, peer_mapping);
 			ret = 0;
 			break;

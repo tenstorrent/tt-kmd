@@ -444,6 +444,10 @@ struct peer_resource_mapping {
 
 	dma_addr_t mapped_address;
 	size_t size;
+
+	// The peer's TLB window kept out of the pool while mapped, or -1.
+	int held_tlb;
+	struct tenstorrent_device *peer_dev;
 };
 
 // This replaces tenstorrent_query_mappings from ioctl.h with a version
@@ -943,6 +947,60 @@ long ioctl_unpin_pages(struct chardev_private *priv,
 	return ret;
 }
 
+// Takes an export reference on the TLB window owned by peer_priv that contains
+// [offset, offset + length) of BAR bar, the same reference a dma-buf export
+// takes, so the window cannot return to the pool while it is mapped. Returns
+// the window id, -EPERM if no window of peer_priv contains the range, or
+// -EINVAL if the peer has no TLB windows to describe.
+static int hold_peer_tlb(struct chardev_private *peer_priv, u32 bar, u64 offset, u64 length)
+{
+	struct tenstorrent_device *peer_dev = peer_priv->device;
+	struct tlb_descriptor desc;
+	unsigned int id;
+	int ret = -EPERM;
+
+	if (!peer_dev->dev_class->describe_tlb)
+		return -EINVAL;
+
+	mutex_lock(&peer_priv->tlb_mutex);
+	for_each_set_bit(id, peer_priv->tlbs, TENSTORRENT_MAX_INBOUND_TLBS) {
+		if (peer_dev->dev_class->describe_tlb(peer_dev, id, &desc) != 0 || desc.bar != bar)
+			continue;
+
+		if (offset >= desc.bar_offset && offset + length <= desc.bar_offset + desc.size) {
+			get_device(&peer_dev->dev);
+			tenstorrent_tlb_export_get(peer_dev, id);
+			atomic_inc(&peer_dev->peer_tlb_holds);
+			ret = id;
+			break;
+		}
+	}
+	mutex_unlock(&peer_priv->tlb_mutex);
+
+	return ret;
+}
+
+static void release_peer_tlb(struct tenstorrent_device *peer_dev, int held_tlb)
+{
+	if (held_tlb < 0)
+		return;
+
+	atomic_dec(&peer_dev->peer_tlb_holds);
+	tenstorrent_tlb_export_put(peer_dev, held_tlb);
+	put_device(&peer_dev->dev);
+}
+
+// Caller holds priv->mutex.
+static void release_peer_mapping(struct chardev_private *priv, struct peer_resource_mapping *peer_mapping)
+{
+	dma_unmap_resource(&priv->device->pdev->dev, peer_mapping->mapped_address, peer_mapping->size,
+			   DMA_BIDIRECTIONAL, 0);
+	release_peer_tlb(peer_mapping->peer_dev, peer_mapping->held_tlb);
+
+	list_del(&peer_mapping->list);
+	kfree(peer_mapping);
+}
+
 long ioctl_map_peer_bar(struct chardev_private *priv,
 			struct tenstorrent_map_peer_bar __user *arg) {
 
@@ -952,6 +1010,7 @@ long ioctl_map_peer_bar(struct chardev_private *priv,
 	resource_size_t resource_len;
 	phys_addr_t phys_addr;
 	dma_addr_t mapping;
+	int held_tlb = -1;
 	int ret;
 
 	struct tenstorrent_map_peer_bar_in in;
@@ -963,7 +1022,7 @@ long ioctl_map_peer_bar(struct chardev_private *priv,
 	if (copy_from_user(&in, &arg->in, sizeof(in)) != 0)
 		return -EFAULT;
 
-	if (in.flags != 0)
+	if (in.flags & ~TENSTORRENT_MAP_PEER_BAR_HOLD_TLB)
 		return -EINVAL;
 
 	if (in.peer_bar_index >= PCI_NUM_RESOURCES)
@@ -992,10 +1051,18 @@ long ioctl_map_peer_bar(struct chardev_private *priv,
 		goto err_fput;
 	}
 
+	if (in.flags & TENSTORRENT_MAP_PEER_BAR_HOLD_TLB) {
+		held_tlb = hold_peer_tlb(peer_priv, in.peer_bar_index, in.peer_bar_offset, in.peer_bar_length);
+		if (held_tlb < 0) {
+			ret = held_tlb;
+			goto err_fput;
+		}
+	}
+
 	peer_mapping = kmalloc(sizeof(*peer_mapping), GFP_KERNEL);
 	if (!peer_mapping) {
 		ret = -ENOMEM;
-		goto err_fput;
+		goto err_release_tlb;
 	}
 
 	// Avoid deadlocks on concurrent calls to IOCTL_MAP_PEER_BAR
@@ -1023,6 +1090,8 @@ long ioctl_map_peer_bar(struct chardev_private *priv,
 
 	peer_mapping->mapped_address = mapping;
 	peer_mapping->size = in.peer_bar_length;
+	peer_mapping->held_tlb = held_tlb;
+	peer_mapping->peer_dev = peer_priv->device;
 
 	out.dma_address = mapping;
 
@@ -1048,8 +1117,39 @@ err_unlock:
 
 	kfree(peer_mapping);
 
+err_release_tlb:
+	release_peer_tlb(peer_priv->device, held_tlb);
+
 err_fput:
 	fput(peer_file);
+
+	return ret;
+}
+
+long ioctl_unmap_peer_bar(struct chardev_private *priv,
+			  struct tenstorrent_unmap_peer_bar __user *arg)
+{
+	struct tenstorrent_unmap_peer_bar in = {0};
+	struct peer_resource_mapping *peer_mapping;
+	long ret = -ENOENT;
+
+	if (copy_from_user(&in, arg, sizeof(in)) != 0)
+		return -EFAULT;
+
+	if (in.argsz != sizeof(in) || in.flags != 0)
+		return -EINVAL;
+
+	// Without a translating IOMMU, mappings of the same peer offset share an
+	// address, so the size tells them apart.
+	mutex_lock(&priv->mutex);
+	list_for_each_entry(peer_mapping, &priv->peer_mappings, list) {
+		if (peer_mapping->mapped_address == in.dma_address && peer_mapping->size == in.size) {
+			release_peer_mapping(priv, peer_mapping);
+			ret = 0;
+			break;
+		}
+	}
+	mutex_unlock(&priv->mutex);
 
 	return ret;
 }
@@ -1842,12 +1942,8 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 		unpin_pinned_page_range(priv, pinning);
 	}
 
-	list_for_each_entry_safe(peer_mapping, tmp_peer_mapping, &priv->peer_mappings, list) {
-		dma_unmap_resource(&priv->device->pdev->dev, peer_mapping->mapped_address, peer_mapping->size, DMA_BIDIRECTIONAL, 0);
-
-		list_del(&peer_mapping->list);
-		kfree(peer_mapping);
-	}
+	list_for_each_entry_safe(peer_mapping, tmp_peer_mapping, &priv->peer_mappings, list)
+		release_peer_mapping(priv, peer_mapping);
 
 	mutex_unlock(&priv->mutex);
 }

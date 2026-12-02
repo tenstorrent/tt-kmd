@@ -372,18 +372,18 @@ static long ioctl_reset_device(struct chardev_private *priv,
 		return -EFAULT;
 
 	// Refuse a destructive in-place reset while any TLB window is exported as
-	// a dma-buf: an importer may be doing peer-to-peer DMA into it, and a
-	// pin-only importer cannot be revoked to make the reset safe. See the
-	// EXPORT_TLB_DMABUF rationale in ioctl.h. RESTORE_STATE and the POST_RESET
-	// flags are the re-init halves of a reset sequence, not destructive, so
-	// they are left alone.
+	// a dma-buf or held by a peer's MAP_PEER_BAR mapping: an importer or peer
+	// may be doing peer-to-peer DMA into it, and neither can be revoked to make
+	// the reset safe. See the EXPORT_TLB_DMABUF rationale in ioctl.h.
+	// RESTORE_STATE and the POST_RESET flags are the re-init halves of a reset
+	// sequence, not destructive, so they are left alone.
 	switch (in.flags) {
 	case TENSTORRENT_RESET_DEVICE_RESET_PCIE_LINK:
 	case TENSTORRENT_RESET_DEVICE_CONFIG_WRITE:
 	case TENSTORRENT_RESET_DEVICE_USER_RESET:
 	case TENSTORRENT_RESET_DEVICE_ASIC_RESET:
 	case TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET:
-		if (tenstorrent_has_tlb_dmabuf_exports(tt_dev))
+		if (tenstorrent_has_tlb_dmabuf_exports(tt_dev) || atomic_read(&tt_dev->peer_tlb_holds) != 0)
 			return -EBUSY;
 		break;
 	default:
@@ -1069,6 +1069,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 		case TENSTORRENT_IOCTL_MAP_PEER_BAR:
 			ret = ioctl_map_peer_bar(priv, (struct tenstorrent_map_peer_bar __user *)arg);
+			break;
+
+		case TENSTORRENT_IOCTL_UNMAP_PEER_BAR:
+			ret = ioctl_unmap_peer_bar(priv, (struct tenstorrent_unmap_peer_bar __user *)arg);
 			break;
 
 		case TENSTORRENT_IOCTL_UNPIN_PAGES:

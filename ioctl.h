@@ -31,6 +31,7 @@
 #define TENSTORRENT_IOCTL_SMC_MSG		_IO(TENSTORRENT_IOCTL_MAGIC, 17)
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
+#define TENSTORRENT_IOCTL_UNMAP_PEER_BAR	_IO(TENSTORRENT_IOCTL_MAGIC, 20)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -295,6 +296,40 @@ struct tenstorrent_map_peer_bar_out {
 struct tenstorrent_map_peer_bar {
 	struct tenstorrent_map_peer_bar_in in;
 	struct tenstorrent_map_peer_bar_out out;
+};
+
+/*
+ * For tenstorrent_map_peer_bar_in.flags: the range must lie within one TLB
+ * window that peer_fd owns, and that window stays out of the allocation pool
+ * until the mapping is removed, even across FREE_TLB or close() of peer_fd.
+ * Without it, a window freed by its owner can be reallocated to another client
+ * while this device still reaches it through the mapping. While any window is
+ * held, a destructive RESET_DEVICE of the peer is refused with -EBUSY.
+ *
+ * The hold does not survive removal of the peer device: a re-probed peer
+ * starts with a fresh pool. peer_bar_offset is 32 bits, so of the 4 GiB
+ * windows in BAR4 only the first can be held. Drivers that predate the flag
+ * reject it with -EINVAL; probe for support with UNMAP_PEER_BAR, which they
+ * reject with -ENOTTY.
+ */
+#define TENSTORRENT_MAP_PEER_BAR_HOLD_TLB	(1U << 0)
+
+/**
+ * struct tenstorrent_unmap_peer_bar - remove one MAP_PEER_BAR mapping of this fd
+ *
+ * Without it, a mapping, and the window it holds, lasts until this fd closes.
+ * Returns -ENOENT if this fd has no such mapping.
+ *
+ * @argsz: Must be sizeof(struct tenstorrent_unmap_peer_bar).
+ * @flags: Reserved for future use, must be 0.
+ * @dma_address: The dma_address MAP_PEER_BAR returned on this fd.
+ * @size: The peer_bar_length of that mapping.
+ */
+struct tenstorrent_unmap_peer_bar {
+	__u32 argsz;
+	__u32 flags;
+	__u64 dma_address;
+	__u64 size;
 };
 
 struct tenstorrent_allocate_tlb_in {

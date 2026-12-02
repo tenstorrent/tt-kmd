@@ -98,6 +98,9 @@ struct tenstorrent_device {
 	struct list_head dmabuf_exports;
 	struct mutex dmabuf_export_lock;
 
+	// Windows of this device held by other devices' MAP_PEER_BAR mappings.
+	atomic_t peer_tlb_holds;
+
 	struct mutex arc_msg_mutex; // Always innermost; don't take reset_rwsem while holding.
 	struct list_head arc_msg_queue;	// SW queue of chardev_private, via chardev_msg.queue_node
 	struct chardev_private *arc_msg_inflight; // owner of the message in the FW queue, or NULL

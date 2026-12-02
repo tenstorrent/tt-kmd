@@ -46,6 +46,8 @@ long ioctl_unpin_pages(struct chardev_private *priv,
 		     struct tenstorrent_unpin_pages __user *arg);
 long ioctl_map_peer_bar(struct chardev_private *priv,
 			struct tenstorrent_map_peer_bar __user *arg);
+long ioctl_unmap_peer_bar(struct chardev_private *priv,
+			  struct tenstorrent_unmap_peer_bar __user *arg);
 long ioctl_allocate_tlb(struct chardev_private *priv,
 			struct tenstorrent_allocate_tlb __user *arg);
 long ioctl_free_tlb(struct chardev_private *priv,

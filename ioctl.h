@@ -573,4 +573,95 @@ struct tenstorrent_noc_io {
 	__u64 value;
 };
 
+/**
+ * TENSTORRENT_URING_CMD_DMA_WRITE - Host-to-device DMA (Blackhole)
+ *
+ * An io_uring command, not an ioctl: an IORING_OP_URING_CMD SQE on a device
+ * fd, with cmd_op TENSTORRENT_URING_CMD_DMA_WRITE and a struct
+ * tenstorrent_dma_write in the command area (a plain 64-byte SQE is enough).
+ * Needs Linux 6.6 or newer.
+ *
+ * Requests from every fd on a chip share one FIFO and run in submission order.
+ * Each SQE becomes one engine chain, one element per descriptor. Descriptors
+ * are never split, merged or reordered; a request that can't run as given is
+ * rejected.
+ *
+ * The driver holds TENSTORRENT_DMA_WINDOWS TLB windows of
+ * TENSTORRENT_DMA_WINDOW_SIZE for DMA and binds one to each region a request
+ * touches. A region is an endpoint (x, y, noc) plus one window-sized,
+ * window-aligned address range.
+ *
+ * Each SQE gets one CQE. res is 0 once the engine has issued every write in
+ * the chain. Otherwise it is one of the following; when more than one applies,
+ * which one is reported is not defined.
+ * - -EINVAL: an unknown cmd_op; a non-zero flags or reserved field; count
+ *   outside 1..TENSTORRENT_DMA_MAX_DESCS; a descriptor of size 0; or a source
+ *   outside the fd's PIN_PAGES ranges and ALLOCATE_DMA_BUF buffers.
+ * - -ENOSPC: the request doesn't fit the DMA windows: its descriptors touch
+ *   more than TENSTORRENT_DMA_WINDOWS regions, or one crosses a
+ *   TENSTORRENT_DMA_WINDOW_SIZE boundary.
+ * - -EFAULT: the descriptor array can't be read.
+ * - -ENOMEM: no memory for the request.
+ * - -EBUSY: TENSTORRENT_DMA_MAX_QUEUED requests from all fds are already
+ *   waiting on the chip; retry once some have completed.
+ * - -EOPNOTSUPP: not a Blackhole, kernel older than 6.6, or firmware that keeps
+ *   HDMA channel 1; also whenever DMA is off, as after a channel that wouldn't
+ *   stop.
+ * - -ENODEV: the fd is stale, the device has been reset and is not initialized
+ *   again yet, or a reset or removal failed the request.
+ * - -ETIMEDOUT or -EIO: the chain timed out (2 s plus 1 ms per MiB, at most
+ *   10 s) or the engine aborted it; the channel is reset and the queue moves
+ *   on. If the channel won't stop, DMA stays off until the device is reset,
+ *   the requests still waiting fail with the same error, and the failed
+ *   request stays counted as in flight for its fd.
+ *
+ * Destinations are not checked, as with TLB windows: the source check keeps
+ * the engine from reading memory the fd doesn't own, but fds aren't isolated
+ * from each other's writes.
+ *
+ * The descriptor array must stay valid until the CQE. UNPIN_PAGES fails with
+ * -EBUSY while the fd that pinned the range has DMA queued or running. Closing
+ * the fd lets queued requests finish, as io_uring holds the file until then.
+ */
+#define TENSTORRENT_URING_CMD_DMA_WRITE	_IO(TENSTORRENT_IOCTL_MAGIC, 32)
+
+#define TENSTORRENT_DMA_WINDOWS		8
+#define TENSTORRENT_DMA_WINDOW_SIZE	(1U << 21)
+#define TENSTORRENT_DMA_MAX_DESCS	1024
+#define TENSTORRENT_DMA_MAX_QUEUED	128	/* Waiting per chip, besides the running one */
+
+/**
+ * struct tenstorrent_dma_desc - one contiguous host-to-device copy
+ * @src: Source IOVA (or physical address without an IOMMU), as PIN_PAGES or
+ *       ALLOCATE_DMA_BUF returned it, plus an offset.
+ * @addr: Destination address at the NOC endpoint.
+ * @size: Bytes to copy, not 0. [addr, addr + size) must not cross a
+ *        TENSTORRENT_DMA_WINDOW_SIZE boundary.
+ * @x: Destination X coordinate.
+ * @y: Destination Y coordinate.
+ * @noc: NOC to use.
+ * @reserved: Must be 0.
+ */
+struct tenstorrent_dma_desc {
+	__u64 src;
+	__u64 addr;
+	__u32 size;
+	__u16 x;
+	__u16 y;
+	__u8 noc;
+	__u8 reserved[7];
+};
+
+/**
+ * struct tenstorrent_dma_write - TENSTORRENT_URING_CMD_DMA_WRITE payload
+ * @descs: User pointer to an array of struct tenstorrent_dma_desc.
+ * @count: Number of descriptors, 1..TENSTORRENT_DMA_MAX_DESCS.
+ * @flags: Must be 0.
+ */
+struct tenstorrent_dma_write {
+	__u64 descs;
+	__u32 count;
+	__u32 flags;
+};
+
 #endif

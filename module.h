@@ -29,6 +29,9 @@ extern bool power_policy;
 extern uint idle_power_down_grace_ms;
 extern bool fw_logging;
 extern uint fw_log_level;
+#define P2P_PCI_ALLOW_LEN 256
+extern char p2p_pci_allow[P2P_PCI_ALLOW_LEN];
+extern ulong p2p_pci_max_bytes;
 
 extern struct tenstorrent_device_class wormhole_class;
 extern struct tenstorrent_device_class blackhole_class;

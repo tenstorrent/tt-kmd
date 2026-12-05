@@ -31,6 +31,7 @@
 #define TENSTORRENT_IOCTL_SMC_MSG		_IO(TENSTORRENT_IOCTL_MAGIC, 17)
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
+#define TENSTORRENT_IOCTL_MAP_PCI_BAR		_IO(TENSTORRENT_IOCTL_MAGIC, 20)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -295,6 +296,53 @@ struct tenstorrent_map_peer_bar_out {
 struct tenstorrent_map_peer_bar {
 	struct tenstorrent_map_peer_bar_in in;
 	struct tenstorrent_map_peer_bar_out out;
+};
+
+/*
+ * TENSTORRENT_IOCTL_MAP_PCI_BAR - map a window of another (non-Tenstorrent) PCI device's memory BAR for
+ * peer-to-peer access by this device, e.g. an RDMA NIC's doorbell page so device cores can ring it.
+ *
+ * The window [bar_offset, bar_offset + length) of BAR @bar_index of the PCI function
+ * @pci_domain:@pci_bus:@pci_devfn is mapped into this device's DMA address space (dma_map_resource) and
+ * out.dma_address is the address this device uses to reach it (on Blackhole: a NOC-to-PCIe address with the top
+ * six bits clear, which bypasses the outbound iATU). The mapping lasts until the fd is closed; it holds a reference
+ * on the peer pci_dev.
+ *
+ * Authorization: CAP_SYS_ADMIN, or the window is allowed by the root-writable module parameter p2p_pci_allow
+ * (/sys/module/tenstorrent/parameters/p2p_pci_allow; comma-separated entries "DDDD:BB:DD.F" = any memory BAR,
+ * "DDDD:BB:DD.F@N" = BAR N, "DDDD:BB:DD.F@N+OFF/LEN" = BAR N inside [OFF, OFF + LEN)) and is at most
+ * p2p_pci_max_bytes (default one page). Use the window form for unprivileged access: e.g. an RDMA NIC BAR also holds
+ * its control registers and other users' doorbells. Refused: Tenstorrent peers (use TENSTORRENT_IOCTL_MAP_PEER_BAR),
+ * bridges, peers without a bound driver, non-memory and unassigned BARs.
+ *
+ * The mapping is made in this device's DMA domain, which every opener of the device shares: while it exists, any
+ * code running on the device can write the window. Stop device-side users and close the fd before resetting,
+ * unbinding or removing the peer: the mapping keeps the pci_dev alive, not the BAR assignment or the driver binding.
+ *
+ * Whether peer-to-peer traffic actually reaches the peer depends on the platform (root complex / ACS routing): the
+ * two devices must not share a PCIe switch without ACS redirect (separate IOMMU groups are a good sign).
+ *
+ * @bar_offset and @length must be page aligned, @length non-zero, @flags 0.
+ */
+struct tenstorrent_map_pci_bar_in {
+	__u32 pci_domain;
+	__u32 pci_bus;
+	__u32 pci_devfn;	/* PCI_DEVFN(slot, function) */
+	__u32 bar_index;
+	__u64 bar_offset;
+	__u64 length;
+	__u32 flags;
+	__u32 reserved;
+};
+
+struct tenstorrent_map_pci_bar_out {
+	__u64 dma_address;
+	__u64 reserved;
+};
+
+struct tenstorrent_map_pci_bar {
+	struct tenstorrent_map_pci_bar_in in;
+	struct tenstorrent_map_pci_bar_out out;
 };
 
 struct tenstorrent_allocate_tlb_in {

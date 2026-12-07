@@ -399,6 +399,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 			return -EBUSY;
 		if (tt_dev->dev_class->dma_quiesce)
 			tt_dev->dev_class->dma_quiesce(tt_dev, !tt_dev->needs_hw_init);
+		tenstorrent_counter_wait_fail_all(tt_dev);
 		break;
 	default:
 		break;
@@ -1151,18 +1152,34 @@ static int tt_cdev_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
 {
 	struct chardev_private *priv = cmd->file->private_data;
 	struct tenstorrent_device *tt_dev = priv->device;
-	const struct tenstorrent_dma_write *payload;
-	struct tenstorrent_dma_write args;
+	const struct tenstorrent_dma_write *dma_payload;
+	const struct tenstorrent_wait_counter *wait_payload;
+	struct tenstorrent_dma_write dma_args;
+	struct tenstorrent_wait_counter wait_args;
 	int ret;
 
-	if (cmd->cmd_op != TENSTORRENT_URING_CMD_DMA_WRITE)
-		return -EINVAL;
-
 	// The SQE may still be writable by user space; read it once.
-	payload = tt_uring_cmd_payload(cmd, struct tenstorrent_dma_write);
-	args.descs = READ_ONCE(payload->descs);
-	args.count = READ_ONCE(payload->count);
-	args.flags = READ_ONCE(payload->flags);
+	switch (cmd->cmd_op) {
+	case TENSTORRENT_URING_CMD_DMA_WRITE:
+		dma_payload = tt_uring_cmd_payload(cmd, struct tenstorrent_dma_write);
+		dma_args.descs = READ_ONCE(dma_payload->descs);
+		dma_args.count = READ_ONCE(dma_payload->count);
+		dma_args.flags = READ_ONCE(dma_payload->flags);
+		break;
+
+	case TENSTORRENT_URING_CMD_WAIT_COUNTER:
+		wait_payload = tt_uring_cmd_payload(cmd, struct tenstorrent_wait_counter);
+		wait_args.buf_index = READ_ONCE(wait_payload->buf_index);
+		wait_args.flags = READ_ONCE(wait_payload->flags);
+		wait_args.reserved = READ_ONCE(wait_payload->reserved);
+		wait_args.offset = READ_ONCE(wait_payload->offset);
+		wait_args.target = READ_ONCE(wait_payload->target);
+		wait_args.timeout_ms = READ_ONCE(wait_payload->timeout_ms);
+		break;
+
+	default:
+		return -EINVAL;
+	}
 
 	// A reset can hold reset_rwsem for a long time. Don't block the
 	// submitting task on it: io_uring retries from a worker, which may block.
@@ -1174,8 +1191,10 @@ static int tt_cdev_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
 	}
 
 	ret = tt_cdev_ioctl_check(priv, cmd->cmd_op);
-	if (ret == 0)
-		ret = tt_dev->dev_class->dma_write ? tt_dev->dev_class->dma_write(priv, cmd, &args)
+	if (ret == 0 && cmd->cmd_op == TENSTORRENT_URING_CMD_WAIT_COUNTER)
+		ret = tenstorrent_counter_wait_submit(priv, cmd, &wait_args);
+	else if (ret == 0)
+		ret = tt_dev->dev_class->dma_write ? tt_dev->dev_class->dma_write(priv, cmd, &dma_args)
 						   : -EOPNOTSUPP;
 
 	up_read(&tt_dev->reset_rwsem);

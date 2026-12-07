@@ -664,4 +664,64 @@ struct tenstorrent_dma_write {
 	__u32 flags;
 };
 
+/**
+ * TENSTORRENT_URING_CMD_WAIT_COUNTER - Wait for a counter in host memory
+ *
+ * An io_uring command, as TENSTORRENT_URING_CMD_DMA_WRITE: an
+ * IORING_OP_URING_CMD SQE on a device fd, with cmd_op
+ * TENSTORRENT_URING_CMD_WAIT_COUNTER and a struct tenstorrent_wait_counter in
+ * the command area. Needs Linux 6.6 or newer.
+ *
+ * The counter is a little-endian 32-bit value in one of the fd's
+ * ALLOCATE_DMA_BUF buffers, advanced by the device (a core writing a
+ * completion record to host memory, for example). The command completes once
+ * the counter has reached the target, compared modulo 2^32:
+ * (__s32)(counter - target) >= 0.
+ *
+ * The driver checks the counter when the command is submitted, on every
+ * interrupt from the device, and at the timeout. Whatever advances the counter
+ * should raise an MSI after the write, or the command completes only at its
+ * timeout. Interrupts are not counted, so one MSI may complete many commands,
+ * and MSIs for other purposes do no harm.
+ *
+ * Each SQE gets one CQE. res is 0 once the counter has reached the target.
+ * Otherwise it is one of:
+ * - -ETIMEDOUT: timeout_ms passed first.
+ * - -EINVAL: an unknown cmd_op; a non-zero flags or reserved field; no buffer
+ *   buf_index on this fd; an offset that is not a multiple of 4 or leaves no
+ *   room for the counter; a timeout_ms of 0 or over
+ *   TENSTORRENT_WAIT_COUNTER_MAX_TIMEOUT_MS.
+ * - -EBUSY: TENSTORRENT_WAIT_COUNTER_MAX_PENDING commands are already waiting
+ *   on the device; retry once some have completed.
+ * - -ENOMEM: no memory for the command.
+ * - -EOPNOTSUPP: kernel older than 6.6, or the device has no interrupt.
+ * - -ENODEV: the fd is stale, or a reset, suspend or removal of the device
+ *   ended the wait.
+ *
+ * Closing the fd doesn't end a pending command: io_uring holds the file, and
+ * with it the buffer, until the CQE.
+ */
+#define TENSTORRENT_URING_CMD_WAIT_COUNTER	_IO(TENSTORRENT_IOCTL_MAGIC, 33)
+
+#define TENSTORRENT_WAIT_COUNTER_MAX_TIMEOUT_MS	10000
+#define TENSTORRENT_WAIT_COUNTER_MAX_PENDING	256	/* Per device, from all fds */
+
+/**
+ * struct tenstorrent_wait_counter - TENSTORRENT_URING_CMD_WAIT_COUNTER payload
+ * @buf_index: The fd's ALLOCATE_DMA_BUF buffer that holds the counter.
+ * @flags: Must be 0.
+ * @reserved: Must be 0.
+ * @offset: Byte offset of the counter in the buffer, a multiple of 4.
+ * @target: Value the counter has to reach.
+ * @timeout_ms: Longest wait, 1..TENSTORRENT_WAIT_COUNTER_MAX_TIMEOUT_MS.
+ */
+struct tenstorrent_wait_counter {
+	__u8 buf_index;
+	__u8 flags;
+	__u16 reserved;
+	__u32 offset;
+	__u32 target;
+	__u32 timeout_ms;
+};
+
 #endif

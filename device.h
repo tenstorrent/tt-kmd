@@ -13,6 +13,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#include "counter_wait.h"
 #include "ioctl.h"
 #include "memory.h"
 #include "telemetry.h"
@@ -55,6 +56,8 @@ struct tenstorrent_device {
 	bool interrupt_enabled;
 	unsigned int interrupt_vectors;	// Allocated while interrupt_enabled
 	unsigned int irq_base;		// IRQ of vector 0; MSI vectors are consecutive
+
+	struct counter_waits counter_waits;	// TENSTORRENT_URING_CMD_WAIT_COUNTER
 
 	struct mutex chardev_mutex;
 	bool chardev_excl_held;	// An O_EXCL fd is currently open

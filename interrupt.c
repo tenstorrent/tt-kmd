@@ -19,6 +19,8 @@ static irqreturn_t irq_handler(int irq, void *device)
 	if (tt_dev->dev_class->interrupt)
 		tt_dev->dev_class->interrupt(tt_dev, irq - tt_dev->irq_base);
 
+	tenstorrent_counter_wait_interrupt(tt_dev);
+
 	return IRQ_HANDLED;
 }
 

@@ -81,12 +81,13 @@ int tenstorrent_device_free_tlb(struct tenstorrent_device *tt_dev, unsigned int 
 }
 
 // Take an export reference on an allocated TLB window, keeping it allocated
-// (and out of the free pool) for the lifetime of a dma-buf export, even across
-// FREE_TLB or close() of the owning fd. The caller must currently own the
-// window. Pairs with tenstorrent_tlb_export_put().
+// (and out of the free pool) for the lifetime of a dma-buf export or a held
+// peer mapping, even across FREE_TLB or close() of the owning fd. The caller
+// must currently own the window. Pairs with tenstorrent_tlb_export_put().
 void tenstorrent_tlb_export_get(struct tenstorrent_device *tt_dev, unsigned int id)
 {
 	refcount_inc(&tt_dev->tlb_refcount[id]);
+	atomic_inc(&tt_dev->tlb_exports);
 }
 
 // Release an export reference taken by tenstorrent_tlb_export_get(). When the
@@ -94,6 +95,7 @@ void tenstorrent_tlb_export_get(struct tenstorrent_device *tt_dev, unsigned int 
 // the pool.
 void tenstorrent_tlb_export_put(struct tenstorrent_device *tt_dev, unsigned int id)
 {
+	atomic_dec(&tt_dev->tlb_exports);
 	if (refcount_dec_and_test(&tt_dev->tlb_refcount[id]))
 		clear_bit(id, tt_dev->tlbs);
 }

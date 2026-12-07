@@ -950,18 +950,31 @@ long ioctl_unpin_pages(struct chardev_private *priv,
 // Takes an export reference on the TLB window owned by peer_priv that contains
 // [offset, offset + length) of BAR bar, the same reference a dma-buf export
 // takes, so the window cannot return to the pool while it is mapped. Returns
-// the window id, -EPERM if no window of peer_priv contains the range, or
-// -EINVAL if the peer has no TLB windows to describe.
+// the window id, -EPERM if no window of peer_priv contains the range, -EINVAL
+// if the peer has no TLB windows to describe, -EBUSY if the peer is being
+// reset, or -ENODEV if peer_priv is stale.
 static int hold_peer_tlb(struct chardev_private *peer_priv, u32 bar, u64 offset, u64 length)
 {
 	struct tenstorrent_device *peer_dev = peer_priv->device;
 	struct tlb_descriptor desc;
 	unsigned int id;
-	int ret = -EPERM;
+	int ret;
 
 	if (!peer_dev->dev_class->describe_tlb)
 		return -EINVAL;
 
+	// The caller holds its own device's reset_rwsem, not the peer's. Taking
+	// the peer's keeps a hold from slipping in after a peer reset has checked
+	// for exports. Trylock, since two devices mapping each other while both
+	// have resets queued would otherwise deadlock.
+	if (!down_read_trylock(&peer_dev->reset_rwsem))
+		return -EBUSY;
+
+	ret = tt_cdev_ioctl_check(peer_priv, TENSTORRENT_IOCTL_MAP_PEER_BAR);
+	if (ret)
+		goto out;
+
+	ret = -EPERM;
 	mutex_lock(&peer_priv->tlb_mutex);
 	for_each_set_bit(id, peer_priv->tlbs, TENSTORRENT_MAX_INBOUND_TLBS) {
 		if (peer_dev->dev_class->describe_tlb(peer_dev, id, &desc) != 0 || desc.bar != bar)
@@ -970,13 +983,13 @@ static int hold_peer_tlb(struct chardev_private *peer_priv, u32 bar, u64 offset,
 		if (offset >= desc.bar_offset && offset + length <= desc.bar_offset + desc.size) {
 			get_device(&peer_dev->dev);
 			tenstorrent_tlb_export_get(peer_dev, id);
-			atomic_inc(&peer_dev->peer_tlb_holds);
 			ret = id;
 			break;
 		}
 	}
 	mutex_unlock(&peer_priv->tlb_mutex);
-
+out:
+	up_read(&peer_dev->reset_rwsem);
 	return ret;
 }
 
@@ -985,7 +998,6 @@ static void release_peer_tlb(struct tenstorrent_device *peer_dev, int held_tlb)
 	if (held_tlb < 0)
 		return;
 
-	atomic_dec(&peer_dev->peer_tlb_holds);
 	tenstorrent_tlb_export_put(peer_dev, held_tlb);
 	put_device(&peer_dev->dev);
 }
@@ -1570,17 +1582,6 @@ void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev)
 	mutex_unlock(&tt_dev->dmabuf_export_lock);
 }
 
-bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
-{
-	bool any;
-
-	mutex_lock(&tt_dev->dmabuf_export_lock);
-	any = !list_empty(&tt_dev->dmabuf_exports);
-	mutex_unlock(&tt_dev->dmabuf_export_lock);
-
-	return any;
-}
-
 #else /* LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) */
 
 long ioctl_export_tlb_dmabuf(struct chardev_private *priv, struct tenstorrent_export_tlb_dmabuf __user *arg)
@@ -1590,11 +1591,6 @@ long ioctl_export_tlb_dmabuf(struct chardev_private *priv, struct tenstorrent_ex
 
 void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev)
 {
-}
-
-bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
-{
-	return false;
 }
 
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0) */

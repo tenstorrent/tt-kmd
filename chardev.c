@@ -383,7 +383,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	case TENSTORRENT_RESET_DEVICE_USER_RESET:
 	case TENSTORRENT_RESET_DEVICE_ASIC_RESET:
 	case TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET:
-		if (tenstorrent_has_tlb_dmabuf_exports(tt_dev) || atomic_read(&tt_dev->peer_tlb_holds) != 0)
+		if (atomic_read(&tt_dev->tlb_exports) != 0)
 			return -EBUSY;
 		break;
 	default:

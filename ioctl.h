@@ -304,13 +304,16 @@ struct tenstorrent_map_peer_bar {
  * until the mapping is removed, even across FREE_TLB or close() of peer_fd.
  * Without it, a window freed by its owner can be reallocated to another client
  * while this device still reaches it through the mapping. While any window is
- * held, a destructive RESET_DEVICE of the peer is refused with -EBUSY.
+ * held, a destructive RESET_DEVICE of the peer is refused with -EBUSY. A hold
+ * is refused with -EBUSY while a reset or removal of the peer is under way
+ * (retry), and with -ENODEV once peer_fd predates a reset (reopen it).
  *
  * The hold does not survive removal of the peer device: a re-probed peer
  * starts with a fresh pool. peer_bar_offset is 32 bits, so of the 4 GiB
  * windows in BAR4 only the first can be held. Drivers that predate the flag
- * reject it with -EINVAL; probe for support with UNMAP_PEER_BAR, which they
- * reject with -ENOTTY.
+ * reject it with -EINVAL. Probe for support with an UNMAP_PEER_BAR of argsz
+ * sizeof(struct tenstorrent_unmap_peer_bar) and every other field 0: drivers
+ * that support the flag return -ENOENT, older ones -EINVAL.
  */
 #define TENSTORRENT_MAP_PEER_BAR_HOLD_TLB	(1U << 0)
 

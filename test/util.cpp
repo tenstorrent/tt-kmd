@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <system_error>
 #include <cerrno>
 #include <cstddef>
@@ -135,6 +137,49 @@ std::string sysfs_dir_for_bdf(PciBusDeviceFunction bdf)
     snprintf(buf, sizeof(buf), format, bdf.domain, bdf.bus, bdf.device, bdf.function);
 
     return buf;
+}
+
+std::vector<unsigned int> msi_irqs(PciBusDeviceFunction bdf)
+{
+    std::vector<unsigned int> irqs;
+    std::string dir = sysfs_dir_for_bdf(bdf) + "/msi_irqs";
+
+    DIR *d = opendir(dir.c_str());
+    if (!d)
+        return irqs;
+
+    while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] != '.')
+            irqs.push_back(std::stoul(e->d_name));
+    }
+    closedir(d);
+
+    std::sort(irqs.begin(), irqs.end());
+    return irqs;
+}
+
+unsigned long long interrupt_count(unsigned int irq)
+{
+    std::ifstream proc("/proc/interrupts");
+    std::string label = std::to_string(irq) + ":";
+    std::string line;
+
+    while (std::getline(proc, line)) {
+        std::istringstream fields(line);
+        std::string first;
+        fields >> first;
+        if (first != label)
+            continue;
+
+        // Per-CPU counts, up to the chip name.
+        unsigned long long total = 0;
+        unsigned long long n;
+        while (fields >> n)
+            total += n;
+        return total;
+    }
+
+    return 0;
 }
 
 unsigned page_size()

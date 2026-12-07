@@ -31,6 +31,7 @@
 #define TENSTORRENT_IOCTL_SMC_MSG		_IO(TENSTORRENT_IOCTL_MAGIC, 17)
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
+#define TENSTORRENT_IOCTL_GET_MSI_TARGET	_IO(TENSTORRENT_IOCTL_MAGIC, 24)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -571,6 +572,40 @@ struct tenstorrent_noc_io {
 	__u8 reserved0[2];
 	__u64 addr;
 	__u64 value;
+};
+
+/**
+ * TENSTORRENT_IOCTL_GET_MSI_TARGET - Where a device write raises an MSI
+ *
+ * Returns the address and data of one of the device's MSI vectors. A core on
+ * the device raises that interrupt by writing @data, 4 bytes, to @address
+ * upstream, as MSI hardware does: on Blackhole, with a NOC write to the PCIe
+ * tile at @address, bit 60 clear. Such an MSI completes
+ * TENSTORRENT_URING_CMD_WAIT_COUNTER commands.
+ *
+ * Without interrupt remapping the pair follows the IRQ's CPU affinity, so it
+ * can change while the driver is loaded; read it right before handing it to
+ * the device. With remapping (IR-PCI-MSI in /proc/interrupts) it changes
+ * only when the driver is reloaded.
+ *
+ * Errors:
+ * - -EINVAL: @argsz is not sizeof(struct tenstorrent_get_msi_target), @flags
+ *   is not 0, or @vector is not below the number of vectors the device was
+ *   granted.
+ * - -EOPNOTSUPP: the device has no MSI or MSI-X interrupt.
+ *
+ * @argsz: Must be sizeof(struct tenstorrent_get_msi_target).
+ * @flags: Must be 0.
+ * @vector: In: the vector, from 0.
+ * @data: Out: the value to write.
+ * @address: Out: where to write it.
+ */
+struct tenstorrent_get_msi_target {
+	__u32 argsz;
+	__u32 flags;
+	__u32 vector;
+	__u32 data;
+	__u64 address;
 };
 
 /**

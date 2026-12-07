@@ -38,11 +38,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <thread>
 
@@ -242,31 +239,14 @@ void send_msi(int fd)
         THROW_TEST_FAILURE("SEND_PCIE_MSI failed: reply word 0x" + std::to_string(msg.message[0]));
 }
 
-// Interrupts the device has taken, summed over its MSI vectors in
-// /proc/interrupts. Firmware may raise some of its own on vector 0, so a
-// change the test didn't cause makes a timing check meaningless, not wrong.
+// Interrupts the device has taken, over all its vectors. Firmware may raise
+// some of its own on vector 0, so a change the test didn't cause makes a
+// timing check meaningless, not wrong.
 uint64_t interrupt_count(const EnumeratedDevice &dev)
 {
-    std::set<std::string> irqs;
-    for (const auto &e : std::filesystem::directory_iterator(sysfs_dir_for_bdf(dev.location) + "/msi_irqs"))
-        irqs.insert(e.path().filename().string());
-
-    std::ifstream proc("/proc/interrupts");
-    std::string line;
     uint64_t total = 0;
-
-    while (std::getline(proc, line)) {
-        std::istringstream fields(line);
-        std::string irq;
-        fields >> irq;
-        if (irq.empty() || irq.back() != ':' || !irqs.count(irq.substr(0, irq.size() - 1)))
-            continue;
-
-        uint64_t n;
-        while (fields >> n)
-            total += n;
-    }
-
+    for (unsigned int irq : msi_irqs(dev.location))
+        total += ::interrupt_count(irq);
     return total;
 }
 

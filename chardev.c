@@ -27,6 +27,7 @@
 #include "chardev_private.h"
 #include "device.h"
 #include "enumerate.h"
+#include "interrupt.h"
 #include "ioctl.h"
 #include "pcie.h"
 #include "memory.h"
@@ -740,6 +741,27 @@ static long ioctl_noc_write(struct chardev_private *priv, struct tenstorrent_noc
 	return tt_dev->dev_class->noc_write(tt_dev, data.x, data.y, data.addr, &data.value, data.width, data.noc);
 }
 
+static long ioctl_get_msi_target(struct chardev_private *priv, struct tenstorrent_get_msi_target __user *arg)
+{
+	struct tenstorrent_get_msi_target data = {0};
+	long ret;
+
+	if (copy_from_user(&data, arg, sizeof(data)) != 0)
+		return -EFAULT;
+
+	if (data.argsz != sizeof(data) || data.flags != 0)
+		return -EINVAL;
+
+	ret = tenstorrent_msi_target(priv->device, data.vector, &data.address, &data.data);
+	if (ret)
+		return ret;
+
+	if (copy_to_user(arg, &data, sizeof(data)) != 0)
+		return -EFAULT;
+
+	return 0;
+}
+
 // An fd votes for power unless it is power-aware and has requested nothing.
 static bool fd_has_power_contribution(const struct chardev_private *priv)
 {
@@ -1129,6 +1151,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 		case TENSTORRENT_IOCTL_NOC_WRITE:
 			ret = ioctl_noc_write(priv, (struct tenstorrent_noc_io __user *)arg);
+			break;
+
+		case TENSTORRENT_IOCTL_GET_MSI_TARGET:
+			ret = ioctl_get_msi_target(priv, (struct tenstorrent_get_msi_target __user *)arg);
 			break;
 
 		default:

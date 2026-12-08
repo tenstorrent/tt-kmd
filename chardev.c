@@ -104,8 +104,6 @@ int tenstorrent_register_device(struct tenstorrent_device *tt_dev)
 
 	init_waitqueue_head(&tt_dev->resource_lock_waitqueue);
 	init_waitqueue_head(&tt_dev->chardev_excl_waitqueue);
-	init_waitqueue_head(&tt_dev->event_waitqueue);
-	spin_lock_init(&tt_dev->event_lock);
 
 	// device_initialize creates the reference that tenstorrent_pci_remove
 	// drops.  dev.release makes the device kobject the owner of tt_dev's

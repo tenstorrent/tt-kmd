@@ -5,14 +5,15 @@
 // They need liburing 2.2 or newer at build time and an IOMMU, and are skipped
 // without them, or when the device answers EOPNOTSUPP (old firmware or kernel).
 //
-// Verify that data written by DMA reads back through a TLB window, for one
-// descriptor and for many descriptors spread over every DMA window, including
-// one that ends exactly on a window boundary.
+// Verify that data written by DMA reads back through a TLB window, for many
+// descriptors spread over every DMA window, including one that ends exactly on
+// a window boundary, and from an ALLOCATE_DMA_BUF buffer.
 // Verify that a request fails with EINVAL for non-zero flags or reserved bytes,
 // a count of 0 or over the limit, a descriptor of size 0, an unknown command,
-// and a source that is unpinned, runs past the end of a pinning, or was pinned
-// by another fd; and with ENOSPC for a descriptor crossing a window boundary
-// and more regions than windows.
+// and a source that is unpinned, runs past the end of a pinning or a DMA
+// buffer, was pinned by another fd, or wraps around the address space; and
+// with ENOSPC for a descriptor crossing a window boundary and more regions
+// than windows.
 // Verify that unreadable descriptors fail with EFAULT.
 // Verify that UNPIN_PAGES fails with EBUSY while the fd has DMA in flight and
 // succeeds once its CQEs are in.
@@ -26,6 +27,7 @@
 #ifdef HAVE_LIBURING
 
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -205,7 +207,8 @@ Target pick_target(const EnumeratedDevice &dev)
     bool translated = is_blackhole_noc_translation_enabled(dev);
     Target t;
 
-    // The DRAM core the TLB tests use, somewhere in its first 512M.
+    // The DRAM core the TLB tests use. The regions start in its first 512M
+    // and end before 528M.
     t.x = translated ? 17 : 0;
     t.y = translated ? 12 : 0;
     t.base = (RNG() % 256) * WINDOW_SIZE;
@@ -241,21 +244,6 @@ void expect_result(int got, int want, const char *what)
     if (got != want)
         THROW_TEST_FAILURE(std::string("DMA_WRITE ") + what + ": got " + std::to_string(got) +
                            ", expected " + std::to_string(want));
-}
-
-void VerifyDmaWriteOne(const EnumeratedDevice &dev, const Target &t)
-{
-    constexpr uint32_t SIZE = 64 * 1024;
-    DevFd dev_fd(dev.path);
-    int fd = dev_fd.get();
-    PinnedBuffer src(fd, SIZE);
-    Ring ring;
-
-    uint64_t addr = t.region(0) + 0x1000;
-    tenstorrent_dma_desc d = make_desc(src.iova(), t, addr, SIZE);
-
-    expect_result(ring.run(fd, &d, 1), 0, "of one descriptor");
-    verify_device_data(fd, t, addr, src.bytes(), SIZE);
 }
 
 // Two descriptors in every window's region, from different parts of the
@@ -337,10 +325,51 @@ void VerifyDmaWriteRejected(const EnumeratedDevice &dev, const Target &t)
     d = make_desc(other.iova(), t, t.region(0), 256);
     expect_result(ring.run(fd, &d, 1), -EINVAL, "from another fd's pinning");
 
+    d = make_desc(~0ULL - 4, t, t.region(0), 8);
+    expect_result(ring.run(fd, &d, 1), -EINVAL, "from a source that wraps around");
+
     expect_result(ring.run(fd, nullptr, 1), -EFAULT, "with unreadable descriptors");
 
     // And the request that was right all along still runs.
     expect_result(ring.run(fd, &good, 1), 0, "after rejections");
+}
+
+// A source in an ALLOCATE_DMA_BUF buffer, which UMD stages through when there
+// is no IOMMU, up to the buffer's end; and sources past or across that end.
+void VerifyDmaWriteFromDmaBuf(const EnumeratedDevice &dev, const Target &t)
+{
+    constexpr uint32_t SIZE = 64 * 1024;
+    DevFd dev_fd(dev.path);
+    int fd = dev_fd.get();
+    Ring ring;
+
+    tenstorrent_allocate_dma_buf alloc{};
+    alloc.in.requested_size = SIZE;
+    alloc.in.buf_index = 0;
+    if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &alloc) != 0)
+        throw_system_error("ALLOCATE_DMA_BUF failed");
+
+    // The buffer and its mapping go with the fd.
+    void *p = mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, alloc.out.mapping_offset);
+    if (p == MAP_FAILED)
+        throw_system_error("mmap of the DMA buffer failed");
+    std::unique_ptr<void, void (*)(void *)> mapping(p, [](void *m) { munmap(m, SIZE); });
+
+    uint8_t *bytes = static_cast<uint8_t *>(p);
+    for (uint32_t i = 0; i < SIZE; i++)
+        bytes[i] = static_cast<uint8_t>(RNG());
+
+    uint64_t addr = t.region(0) + 0x1000;
+    tenstorrent_dma_desc d = make_desc(alloc.out.physical_address + 0x1000, t, addr, SIZE - 0x1000);
+
+    expect_result(ring.run(fd, &d, 1), 0, "from a DMA buffer to its end");
+    verify_device_data(fd, t, addr, bytes + 0x1000, SIZE - 0x1000);
+
+    d = make_desc(alloc.out.physical_address + SIZE, t, t.region(0), 256);
+    expect_result(ring.run(fd, &d, 1), -EINVAL, "from past the end of a DMA buffer");
+
+    d = make_desc(alloc.out.physical_address + SIZE - 4, t, t.region(0), 8);
+    expect_result(ring.run(fd, &d, 1), -EINVAL, "running off the end of a DMA buffer");
 }
 
 // Requests long enough to still be running when the test looks: each is the
@@ -485,8 +514,8 @@ void TestDmaWrite(const EnumeratedDevice &dev)
         expect_result(r, 0, "of 256 bytes");
     }
 
-    VerifyDmaWriteOne(dev, t);
     VerifyDmaWriteAllWindows(dev, t);
+    VerifyDmaWriteFromDmaBuf(dev, t);
     VerifyDmaWriteRejected(dev, t);
     VerifyDmaUnpinInFlight(dev, t);
     VerifyDmaCloseInFlight(dev, t);

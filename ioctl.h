@@ -35,6 +35,7 @@
 // Development-only ioctls are numbered from 0x80. Their ABI is unstable: they
 // may change or disappear in any release.
 #define TENSTORRENT_IOCTL_DEV_STAGE_BUNDLE	_IO(TENSTORRENT_IOCTL_MAGIC, 0x80)
+#define TENSTORRENT_IOCTL_NOC_BLOCK_IO		_IO(TENSTORRENT_IOCTL_MAGIC, 0x81)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -639,6 +640,59 @@ struct tenstorrent_stage_bundle {
 	__u64 size;
 	__u32 boot_state;
 	__u32 reserved0;
+};
+
+/**
+ * TENSTORRENT_IOCTL_NOC_BLOCK_IO - Move a block of data between a user buffer
+ *                                  and a device address with the DMA engine
+ *
+ * Development-only, unstable ABI; requires CAP_SYS_ADMIN. Keraunos only.
+ *
+ * Pins @user_addr..@user_addr+@len for the duration of the call, then moves the
+ * data with the endpoint's PCIe DMA engine (one fixed channel, see the
+ * keraunos_hdma_channel module parameter) and returns when it has finished or
+ * failed. Like NOC_READ and NOC_WRITE, @addr is a flat 52-bit system physical
+ * address and the KMD cannot tell whether it names anything meaningful: an
+ * access to an unmapped or unclocked address can fail the transfer or hang the
+ * SoC.
+ *
+ * Only one block transfer runs at a time per device; concurrent callers wait.
+ * If the engine does not stop after a timeout, the driver deliberately leaks the
+ * pinned pages (so a still-running engine cannot write freed memory), fails this
+ * and later calls with -EBUSY, and clears the condition on device reset.
+ *
+ * @argsz: Must be sizeof(struct tenstorrent_noc_block_io).
+ * @flags: Exactly one of TENSTORRENT_NOC_BLOCK_IO_READ (device to user buffer)
+ *         or TENSTORRENT_NOC_BLOCK_IO_WRITE (user buffer to device).
+ * @user_addr: Userspace buffer; must be a multiple of 8.
+ * @addr: Device system physical address; must be a multiple of 8.
+ * @len: Length in bytes; nonzero, a multiple of 8, at most 64 MiB.
+ * @timeout_ms: Deadline for each engine transfer, not for the call: the driver
+ *              splits a request (at 4 MiB, at 16 MiB device address boundaries
+ *              and wherever the buffer is not contiguous for the device) and
+ *              each piece gets the full time. 0 selects the default
+ *              (2000 ms); at most 600000. The default suits silicon: on an
+ *              emulator one 64 KiB piece can already take longer.
+ * @reserved0: Must be 0.
+ * @bytes_done: Out: bytes completed, also on error.
+ *
+ * Returns 0 on success, -EPERM without CAP_SYS_ADMIN, -EOPNOTSUPP if the device
+ * has no DMA engine or cannot do DMA, -EINVAL for bad arguments, -EFAULT for a
+ * bad user buffer, -ENODEV if the device went away, -EINTR if a signal arrived
+ * while waiting for another caller's transfer (nothing was moved), -EIO if the
+ * engine reported an error, -ETIMEDOUT if a deadline passed, or -EBUSY as above.
+ */
+struct tenstorrent_noc_block_io {
+	__u32 argsz;
+	__u32 flags;
+#define TENSTORRENT_NOC_BLOCK_IO_READ	(1 << 0)
+#define TENSTORRENT_NOC_BLOCK_IO_WRITE	(1 << 1)
+	__u64 user_addr;
+	__u64 addr;
+	__u64 len;
+	__u32 timeout_ms;
+	__u32 reserved0;
+	__u64 bytes_done;
 };
 
 #endif

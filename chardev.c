@@ -1171,6 +1171,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_dev_stage_bundle(priv, (struct tenstorrent_stage_bundle __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_NOC_BLOCK_IO:
+			ret = ioctl_noc_block_io(priv, (struct tenstorrent_noc_block_io __user *)arg);
+			break;
+
 		default:
 			ret = -EINVAL;
 			break;

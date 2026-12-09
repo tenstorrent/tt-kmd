@@ -72,6 +72,14 @@ MODULE_PARM_DESC(idle_power_down_grace_ms,
 		 "synchronously at close.  Only honored by device classes "
 		 "that opt in via defer_idle_powerdown.");
 
+ushort power_flags_force_on = 0;
+module_param(power_flags_force_on, ushort, 0644);
+MODULE_PARM_DESC(power_flags_force_on,
+		 "Bitmask of power flags (TT_POWER_FLAG_*) that are always set "
+		 "in the power state sent to firmware, whatever clients "
+		 "requested.  Applies from the next message sent.  E.g. 0x2 "
+		 "keeps the GDDR PHYs awake (default=0).");
+
 const struct pci_device_id tenstorrent_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_TENSTORRENT, PCI_DEVICE_ID_GRAYSKULL),
 	  .driver_data=(kernel_ulong_t)NULL}, // Deprecated

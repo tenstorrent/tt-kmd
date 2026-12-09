@@ -796,6 +796,26 @@ static bool power_state_is_idle(const struct tenstorrent_power_state *power_stat
 	return true;
 }
 
+// Send an aggregated power state to firmware.  This is the only path to
+// dev_class->set_power_state, so the sysadmin's power_flags_force_on
+// override is applied here, last.  It changes only what firmware is told:
+// the fds' votes, and the idle decision made from them, are untouched.
+static int send_power_state_locked(struct tenstorrent_device *tt_dev, struct tenstorrent_power_state *power_state)
+{
+	u16 force_on = READ_ONCE(power_flags_force_on) & TT_POWER_FLAG_ALL;
+	u16 voted = power_state->power_flags;
+
+	lockdep_assert_held(&tt_dev->chardev_mutex);
+
+	power_state->power_flags = voted | force_on;
+
+	if (power_state->power_flags != voted)
+		dev_dbg(&tt_dev->pdev->dev, "Power flags overridden: %#x -> %#x (force_on=%#x)\n",
+			voted, power_state->power_flags, force_on);
+
+	return tt_dev->dev_class->set_power_state(tt_dev, power_state);
+}
+
 // Make the device's power state follow the fds' votes.  Call after any vote
 // changes.  A vote for power is sent now and cancels any pending powerdown.
 // An idle vote is not sent; it arms power_down_work, so a close followed by
@@ -831,7 +851,7 @@ static int tenstorrent_update_power_state_locked(struct tenstorrent_device *tt_d
 	// it will see this vote once we drop the mutex and do nothing.
 	cancel_delayed_work(&tt_dev->power_down_work);
 
-	return tt_dev->dev_class->set_power_state(tt_dev, &power_state);
+	return send_power_state_locked(tt_dev, &power_state);
 }
 
 int tenstorrent_update_power_state(struct tenstorrent_device *tt_dev)
@@ -861,7 +881,7 @@ void tenstorrent_power_down_work_func(struct work_struct *work)
 	if (!tt_dev->needs_hw_init && tt_dev->fw_ready) {
 		aggregate_power_state_locked(tt_dev, &power_state);
 		if (power_state_is_idle(&power_state))
-			tt_dev->dev_class->set_power_state(tt_dev, &power_state);
+			send_power_state_locked(tt_dev, &power_state);
 	}
 
 	mutex_unlock(&tt_dev->chardev_mutex);

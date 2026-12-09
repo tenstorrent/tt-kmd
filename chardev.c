@@ -1099,6 +1099,14 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_export_tlb_dmabuf(priv, (struct tenstorrent_export_tlb_dmabuf __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_IMPORT_DMABUF:
+			ret = ioctl_import_dmabuf(priv, (struct tenstorrent_import_dmabuf __user *)arg);
+			break;
+
+		case TENSTORRENT_IOCTL_UNIMPORT_DMABUF:
+			ret = ioctl_unimport_dmabuf(priv, (struct tenstorrent_unimport_dmabuf __user *)arg);
+			break;
+
 		case TENSTORRENT_IOCTL_SMC_MSG:
 			ret = ioctl_arc_msg(priv, (struct tenstorrent_smc_msg __user *)arg);
 			break;
@@ -1261,6 +1269,7 @@ static int tt_cdev_open(struct inode *inode, struct file *file)
 	hash_init(private_data->dmabufs);
 	INIT_LIST_HEAD(&private_data->pinnings);
 	INIT_LIST_HEAD(&private_data->peer_mappings);
+	INIT_LIST_HEAD(&private_data->dmabuf_imports);
 	INIT_LIST_HEAD(&private_data->vma_list);
 	INIT_LIST_HEAD(&private_data->arc_msg.queue_node);
 	mutex_init(&private_data->vma_lock);

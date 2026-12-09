@@ -20,6 +20,7 @@ void TestHwmon(const EnumeratedDevice &dev);
 void TestIoctlOverrun(const EnumeratedDevice &dev);
 void TestIoctlZeroing(const EnumeratedDevice &dev);
 void TestMapPeerBar(const EnumeratedDevice &dev1, const EnumeratedDevice &dev2);
+void TestImportDmabuf(const EnumeratedDevice &initiator, const EnumeratedDevice &target);
 void TestTlbs(const EnumeratedDevice &dev);
 void TestTlbExport(const EnumeratedDevice &dev);
 void TestDeviceRelease(const EnumeratedDevice &dev);
@@ -73,6 +74,10 @@ int main(int argc, char *argv[])
             TestMapPeerBar(devs[i], devs[j]);
         }
     }
+
+    // Each device imports a window of the next one.
+    for (unsigned int i = 0; i < devs.size(); i++)
+        TestImportDmabuf(devs[i], devs[(i + 1) % devs.size()]);
 
     if (!at_least_one_device)
         THROW_TEST_FAILURE("No devices found.");

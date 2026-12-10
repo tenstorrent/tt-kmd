@@ -325,10 +325,16 @@ static int tenstorrent_post_reset_wait(struct chardev_private *priv)
 	ktime_t end;
 	int r;
 
-	// A reset that has not reached the chip fails right away, as it always
-	// has, and after a hotplug reset probe has already done the waiting.
-	if (!tt_dev->needs_hw_init || !is_reset_marker_zero(tt_dev->pdev))
+	// After a hotplug reset probe has already done the waiting.
+	if (!tt_dev->needs_hw_init)
 		return tenstorrent_post_reset(tt_dev, false);
+
+	// A reset that has not reached the chip fails right away, as it always
+	// has. Decide that here, on this one reading of the marker: if
+	// tenstorrent_post_reset were left to read it again, a reset that landed
+	// in between would be re-initialized without waiting for firmware.
+	if (!is_reset_marker_zero(tt_dev->pdev))
+		return -EIO;
 
 	end = ktime_add_ms(ktime_get(), tt_dev->dev_class->fw_ready_timeout_ms);
 

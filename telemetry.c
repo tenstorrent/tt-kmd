@@ -142,6 +142,11 @@ int tt_telemetry_init(struct tenstorrent_device *tt_dev)
 	bool added = false;
 	int r;
 
+	// A class with no telemetry (Keraunos) has no tag table to scan and no
+	// hwmon description, so there is nothing to register.
+	if (!tt_dev->dev_class->populate_telemetry_cache)
+		return 0;
+
 	if (!tt_dev->fw_ready) {
 		tt_telemetry_clear_cache(tt_dev);
 		return -ENODATA;

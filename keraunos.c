@@ -713,9 +713,135 @@ static void keraunos_log_boot_state(struct tenstorrent_device *tt_dev)
 			 (word & KERAUNOS_BOOT_BUNDLE_SEQ_MASK) >> KERAUNOS_BOOT_BUNDLE_SEQ_SHIFT);
 }
 
+// --- Reset --------------------------------------------------------------------
+// The only reset the host can give Keraunos by itself is a PCIe function-level
+// reset. It resets the endpoint function (config space, and whatever the SMC
+// firmware's FLR handler quiesces before it acknowledges) and leaves the link
+// up. The address translation firmware programmed (PCIE_REMAP, the TLB tables)
+// is outside the function and survives: on emulation the TLB tables read back
+// identical before and after an FLR. So the sequence is
+//   ASIC_RESET: quiesce the function, FLR, wait for config space to answer;
+//   POST_RESET: the common code restores config space from the copy saved at
+//               probe, then restore_reset_state() checks the result.
+// Firmware must service the FLR (write app_flr_pf_done); until it does the
+// function does not answer config requests, and pcie_flr() gives up after the
+// kernel's reset-ready timeout (60 s).
+
+#define KERAUNOS_FLR_READY_TIMEOUT_MS	60000u
+
 static void keraunos_save_reset_state(struct tenstorrent_device *tt_dev)
 {
-	dev_info(&tt_dev->pdev->dev, "Keraunos save_reset_state (stub)\n");
+	// Nothing beyond the config space the common code saves at probe.
+}
+
+// COMMAND and the six BAR registers, as the device has them now.
+static void keraunos_read_config(struct pci_dev *pdev, u16 *command, u32 bars[6])
+{
+	int i;
+
+	pci_read_config_word(pdev, PCI_COMMAND, command);
+	for (i = 0; i < 6; i++)
+		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0 + 4 * i, &bars[i]);
+}
+
+static bool keraunos_reset(struct tenstorrent_device *tt_dev, u32 reset_flag)
+{
+	struct pci_dev *pdev = tt_dev->pdev;
+	struct device *dev = &pdev->dev;
+	unsigned long deadline, started = jiffies;
+	u16 command;
+	u32 devcap, bars[6];
+	int ret;
+
+	if (reset_flag != TENSTORRENT_RESET_DEVICE_ASIC_RESET) {
+		dev_err(dev, "Keraunos: reset type %u is not supported\n", reset_flag);
+		return false;
+	}
+
+	pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP, &devcap);
+	if (!(devcap & PCI_EXP_DEVCAP_FLR)) {
+		dev_err(dev, "Keraunos: the function does not advertise FLR\n");
+		return false;
+	}
+
+	// Stop the function decoding memory and mastering the bus, as the PCI
+	// core does before a reset, and leave the reset marker set: the FLR
+	// clears COMMAND, which is how POST_RESET knows a reset happened.
+	pci_write_config_word(pdev, PCI_COMMAND, PCI_COMMAND_INTX_DISABLE | PCI_COMMAND_PARITY);
+
+	ret = pcie_flr(pdev);
+	if (ret) {
+		dev_err(dev, "Keraunos: FLR failed: %d (does firmware service the FLR interrupt?)\n", ret);
+		return false;
+	}
+
+	// pcie_flr() does not wait when the function advertises Immediate
+	// Readiness, which this one does, but the function only answers config
+	// requests again once SMC firmware has serviced the FLR (1 s to 10 s
+	// on emulation). Until then config reads return all-ones.
+	deadline = jiffies + msecs_to_jiffies(KERAUNOS_FLR_READY_TIMEOUT_MS);
+	for (;;) {
+		u16 vendor;
+
+		pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor);
+		if (vendor == pdev->vendor)
+			break;
+		if (time_after(jiffies, deadline)) {
+			dev_err(dev, "Keraunos: no config response %u ms after FLR (vendor 0x%04x); does firmware service the FLR interrupt?\n",
+				KERAUNOS_FLR_READY_TIMEOUT_MS, vendor);
+			return false;
+		}
+		msleep(20);
+	}
+	dev_info(dev, "Keraunos: function answered %u ms after FLR\n",
+		 jiffies_to_msecs(jiffies - started));
+
+	keraunos_read_config(pdev, &command, bars);
+	dev_info(dev, "Keraunos post-FLR: COMMAND 0x%04x BAR0 0x%08x%08x BAR2 0x%08x%08x BAR4 0x%08x%08x\n",
+		 command, bars[1], bars[0], bars[3], bars[2], bars[5], bars[4]);
+	if (command & PCI_COMMAND_PARITY) {
+		dev_err(dev, "Keraunos: FLR left COMMAND 0x%04x set (reset marker not cleared)\n", command);
+		return false;
+	}
+
+	return true;
+}
+
+// Runs after the common code has restored config space. Nothing device-side
+// needs putting back (see above); check that the restore took and that the
+// control plane answers again.
+static void keraunos_restore_reset_state(struct tenstorrent_device *tt_dev)
+{
+	struct keraunos_device *kd = tt_dev_to_keraunos_dev(tt_dev);
+	struct pci_dev *pdev = tt_dev->pdev;
+	struct device *dev = &pdev->dev;
+	u16 command;
+	u32 bars[6], word;
+	bool ok = true;
+	int i;
+
+	keraunos_read_config(pdev, &command, bars);
+	if (!(command & PCI_COMMAND_MEMORY))
+		ok = false;
+	for (i = 0; i < 6; i += 2) {
+		u64 want = pci_bus_address(pdev, i);
+		u64 have = ((u64)bars[i + 1] << 32) | (bars[i] & PCI_BASE_ADDRESS_MEM_MASK);
+
+		if (pci_resource_len(pdev, i) && have != want)
+			ok = false;
+	}
+	if (ok)
+		dev_info(dev, "Keraunos restore: config OK (COMMAND 0x%04x)\n", command);
+	else
+		dev_err(dev, "Keraunos restore: config NOT restored: COMMAND 0x%04x BAR0 0x%08x%08x BAR2 0x%08x%08x BAR4 0x%08x%08x\n",
+			command, bars[1], bars[0], bars[3], bars[2], bars[5], bars[4]);
+
+	if (keraunos_read_boot_state(kd, &word) == 0 && word != 0xFFFFFFFF)
+		dev_info(dev, "Keraunos: post-reset SMC boot state 0x%08x (state %u, bundle seq %u)\n",
+			 word, word & KERAUNOS_BOOT_STATE_MASK,
+			 (word & KERAUNOS_BOOT_BUNDLE_SEQ_MASK) >> KERAUNOS_BOOT_BUNDLE_SEQ_SHIFT);
+	else
+		dev_err(dev, "Keraunos: SMC boot state unreadable over BAR2 after reset\n");
 }
 
 static void keraunos_cleanup_hardware(struct tenstorrent_device *tt_dev)
@@ -757,7 +883,9 @@ struct tenstorrent_device_class keraunos_class = {
 	.streaming_dma_bits = 44,
 	.init_device = keraunos_init,
 	.init_hardware = keraunos_init_hardware,
+	.reset = keraunos_reset,
 	.save_reset_state = keraunos_save_reset_state,
+	.restore_reset_state = keraunos_restore_reset_state,
 	.cleanup_hardware = keraunos_cleanup_hardware,
 	.cleanup_device = keraunos_cleanup,
 	.set_power_state = keraunos_set_power_state,

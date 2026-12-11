@@ -1481,6 +1481,179 @@ bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
 	return any;
 }
 
+// A dma-buf this fd has imported for its device's DMA.
+struct tt_dmabuf_import {
+	struct list_head list;		// node in chardev_private.dmabuf_imports
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;		// NULL once revoked; guarded by dmabuf->resv
+	u32 id;
+};
+
+// The exporter is revoking the buffer (it is pinned, so it never moves). A
+// device's DMA cannot be paused to wait for a new mapping, so the mapping is
+// dropped for good, within the call as dma_buf_invalidate_mappings() requires.
+static void tt_dmabuf_import_invalidate(struct dma_buf_attachment *attach)
+{
+	struct tt_dmabuf_import *imp = attach->importer_priv;
+
+	dma_resv_assert_held(attach->dmabuf->resv);
+
+	if (imp->sgt) {
+		dma_buf_unmap_attachment(attach, imp->sgt, DMA_BIDIRECTIONAL);
+		imp->sgt = NULL;
+	}
+}
+
+static const struct dma_buf_attach_ops tt_dmabuf_import_ops = {
+	.allow_peer2peer = true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	.invalidate_mappings = tt_dmabuf_import_invalidate,
+#else
+	.move_notify = tt_dmabuf_import_invalidate,
+#endif
+};
+
+// Undoes ioctl_import_dmabuf() for an import that is not on any list.
+static void tt_dmabuf_import_free(struct tt_dmabuf_import *imp)
+{
+	struct dma_buf_attachment *attach = imp->attach;
+	struct dma_buf *dmabuf = attach->dmabuf;
+
+	dma_resv_lock(dmabuf->resv, NULL);
+	if (imp->sgt)
+		dma_buf_unmap_attachment(attach, imp->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unpin(attach);
+	dma_resv_unlock(dmabuf->resv);
+
+	dma_buf_detach(dmabuf, attach);
+	dma_buf_put(dmabuf);
+	kfree(imp);
+}
+
+long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import_dmabuf __user *arg)
+{
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct tenstorrent_import_dmabuf in = {0};
+	struct dma_buf_attachment *attach;
+	struct tt_dmabuf_import *imp;
+	struct dma_buf *dmabuf;
+	struct sg_table *sgt;
+	long ret;
+
+	if (copy_from_user(&in, arg, sizeof(in)))
+		return -EFAULT;
+
+	if (in.argsz != sizeof(in) || in.flags != 0)
+		return -EINVAL;
+
+	dmabuf = dma_buf_get(in.dmabuf_fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	// Only another device's TLB window. Other exporters' buffers would need
+	// their fences waited on, and pinning them for userspace without a limit
+	// is not allowed. A device reaching its own BAR through its PCIe core is
+	// not peer-to-peer.
+	if (dmabuf->ops != &tt_tlb_dmabuf_ops || ((struct tt_tlb_dmabuf *)dmabuf->priv)->tt_dev == tt_dev) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	imp = kzalloc(sizeof(*imp), GFP_KERNEL);
+	if (!imp) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+
+	attach = dma_buf_dynamic_attach(dmabuf, &tt_dev->pdev->dev, &tt_dmabuf_import_ops, imp);
+	if (IS_ERR(attach)) {
+		ret = PTR_ERR(attach);
+		goto err_free;
+	}
+	imp->attach = attach;
+
+	// Pinned, so the exporter cannot move the buffer while the device DMAs
+	// into it; only a revoke (tt_dmabuf_import_invalidate) takes the mapping
+	// away.
+	dma_resv_lock(dmabuf->resv, NULL);
+	ret = dma_buf_pin(attach);
+	if (ret) {
+		dma_resv_unlock(dmabuf->resv);
+		goto err_detach;
+	}
+
+	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt)) {
+		ret = PTR_ERR(sgt);
+		dma_buf_unpin(attach);
+		dma_resv_unlock(dmabuf->resv);
+		goto err_detach;
+	}
+	imp->sgt = sgt;
+	// tt_tlb_dmabuf_map() maps the window as one contiguous range.
+	in.dma_address = sg_dma_address(sgt->sgl);
+	in.size = dmabuf->size;
+	dma_resv_unlock(dmabuf->resv);
+
+	mutex_lock(&priv->mutex);
+	imp->id = ++priv->next_import_id;
+	in.id = imp->id;
+	if (copy_to_user(arg, &in, sizeof(in))) {
+		mutex_unlock(&priv->mutex);
+		tt_dmabuf_import_free(imp);
+		return -EFAULT;
+	}
+	list_add(&imp->list, &priv->dmabuf_imports);
+	mutex_unlock(&priv->mutex);
+
+	return 0;
+
+err_detach:
+	dma_buf_detach(dmabuf, attach);
+err_free:
+	kfree(imp);
+err_put:
+	dma_buf_put(dmabuf);
+	return ret;
+}
+
+long ioctl_unimport_dmabuf(struct chardev_private *priv, struct tenstorrent_unimport_dmabuf __user *arg)
+{
+	struct tenstorrent_unimport_dmabuf in = {0};
+	struct tt_dmabuf_import *imp;
+	long ret = -ENOENT;
+
+	if (copy_from_user(&in, arg, sizeof(in)))
+		return -EFAULT;
+
+	if (in.argsz != sizeof(in) || in.flags != 0 || in.reserved != 0)
+		return -EINVAL;
+
+	mutex_lock(&priv->mutex);
+	list_for_each_entry(imp, &priv->dmabuf_imports, list) {
+		if (imp->id == in.id) {
+			list_del(&imp->list);
+			tt_dmabuf_import_free(imp);
+			ret = 0;
+			break;
+		}
+	}
+	mutex_unlock(&priv->mutex);
+
+	return ret;
+}
+
+// Caller holds priv->mutex.
+static void release_dmabuf_imports(struct chardev_private *priv)
+{
+	struct tt_dmabuf_import *imp, *tmp;
+
+	list_for_each_entry_safe(imp, tmp, &priv->dmabuf_imports, list) {
+		list_del(&imp->list);
+		tt_dmabuf_import_free(imp);
+	}
+}
+
 #else /* LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) */
 
 long ioctl_export_tlb_dmabuf(struct chardev_private *priv, struct tenstorrent_export_tlb_dmabuf __user *arg)
@@ -1495,6 +1668,20 @@ void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev)
 bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
 {
 	return false;
+}
+
+long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import_dmabuf __user *arg)
+{
+	return -EOPNOTSUPP;
+}
+
+long ioctl_unimport_dmabuf(struct chardev_private *priv, struct tenstorrent_unimport_dmabuf __user *arg)
+{
+	return -EOPNOTSUPP;
+}
+
+static void release_dmabuf_imports(struct chardev_private *priv)
+{
 }
 
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0) */
@@ -1848,6 +2035,8 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 		list_del(&peer_mapping->list);
 		kfree(peer_mapping);
 	}
+
+	release_dmabuf_imports(priv);
 
 	mutex_unlock(&priv->mutex);
 }

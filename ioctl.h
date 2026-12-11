@@ -31,6 +31,8 @@
 #define TENSTORRENT_IOCTL_SMC_MSG		_IO(TENSTORRENT_IOCTL_MAGIC, 17)
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
+#define TENSTORRENT_IOCTL_IMPORT_DMABUF		_IO(TENSTORRENT_IOCTL_MAGIC, 22)
+#define TENSTORRENT_IOCTL_UNIMPORT_DMABUF	_IO(TENSTORRENT_IOCTL_MAGIC, 23)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -483,6 +485,64 @@ struct tenstorrent_export_tlb_dmabuf {
 	__s32 fd;
 	__u64 offset;
 	__u64 size;
+};
+
+/**
+ * TENSTORRENT_IOCTL_IMPORT_DMABUF - map another device's TLB window for this device's DMA
+ *
+ * Maps a TLB window that another Tenstorrent device exported with
+ * EXPORT_TLB_DMABUF for peer-to-peer DMA by this device, and returns the bus
+ * address at which this device reaches it. Any other dma-buf, including a
+ * window this device exported itself, is refused with -EINVAL.
+ *
+ * The import holds a reference on the dma-buf, so the window stays allocated
+ * until the import is removed with UNIMPORT_DMABUF or this fd is closed,
+ * whatever the exporting process does with its own fds. While it exists, a
+ * destructive RESET_DEVICE of the exporting device returns -EBUSY (see
+ * EXPORT_TLB_DMABUF). Imports are dropped when this device is removed. After a
+ * reset of this device, this fd can no longer UNIMPORT_DMABUF, so its imports,
+ * and the refusal of the exporter's reset, last until it is closed.
+ *
+ * If the exporting device is removed or suspended, the mapping is removed.
+ * That stops late DMA only behind a translating IOMMU, so stop this device's
+ * traffic to the window before the exporter can go away.
+ *
+ * Requires Linux >= 5.8; older kernels return -EOPNOTSUPP.
+ *
+ * @argsz: Must be sizeof(struct tenstorrent_import_dmabuf).
+ * @flags: Reserved for future use, must be 0.
+ * @dmabuf_fd: The dma-buf to import.
+ * @id: OUT: identifies the import to UNIMPORT_DMABUF.
+ * @dma_address: OUT: bus address of the window as seen by this device.
+ * @size: OUT: size of the exported range in bytes.
+ */
+struct tenstorrent_import_dmabuf {
+	__u32 argsz;
+	__u32 flags;
+	__s32 dmabuf_fd;
+	__u32 id;
+	__u64 dma_address;
+	__u64 size;
+};
+
+/**
+ * TENSTORRENT_IOCTL_UNIMPORT_DMABUF - remove an import of this fd
+ *
+ * Unmaps the window and drops the import's reference on the dma-buf. Stop this
+ * device's DMA into the window first: without a translating IOMMU, later
+ * traffic lands in whatever the window is reallocated to. Returns -ENOENT if
+ * this fd has no import with @id.
+ *
+ * @argsz: Must be sizeof(struct tenstorrent_unimport_dmabuf).
+ * @flags: Reserved for future use, must be 0.
+ * @id: The id IMPORT_DMABUF returned on this fd.
+ * @reserved: Must be 0.
+ */
+struct tenstorrent_unimport_dmabuf {
+	__u32 argsz;
+	__u32 flags;
+	__u32 id;
+	__u32 reserved;
 };
 
 /**

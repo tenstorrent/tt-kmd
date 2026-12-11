@@ -26,6 +26,8 @@
 #include "ioctl.h"
 #include "sg_helpers.h"
 #include "tlb.h"
+#include "module.h"
+#include "enumerate.h"
 
 #define BAR0_SIZE (1UL << 29)
 
@@ -444,6 +446,8 @@ struct peer_resource_mapping {
 
 	dma_addr_t mapped_address;
 	size_t size;
+
+	struct pci_dev *peer_pdev;	// reference held for MAP_PCI_BAR mappings, NULL for MAP_PEER_BAR
 };
 
 // This replaces tenstorrent_query_mappings from ioctl.h with a version
@@ -1023,6 +1027,7 @@ long ioctl_map_peer_bar(struct chardev_private *priv,
 
 	peer_mapping->mapped_address = mapping;
 	peer_mapping->size = in.peer_bar_length;
+	peer_mapping->peer_pdev = NULL;
 
 	out.dma_address = mapping;
 
@@ -1051,6 +1056,170 @@ err_unlock:
 err_fput:
 	fput(peer_file);
 
+	return ret;
+}
+
+// Whether the window [off, off + len) of BAR @bar of pdev is allowed by the p2p_pci_allow module parameter.
+// Entries are separated by commas, spaces or newlines, each one of
+//   DDDD:BB:DD.F                any memory BAR of that function, any window
+//   DDDD:BB:DD.F@N              BAR N only, any window
+//   DDDD:BB:DD.F@N+OFF/LEN      BAR N, only inside [OFF, OFF + LEN) (numbers in C notation, e.g. 0x20000/0x10000)
+static bool p2p_entry_allows(const char *e, size_t elen, const char *name, size_t name_len, u32 bar, u64 off, u64 len)
+{
+	char spec[48] = {0};
+	unsigned int want_bar;
+	u64 w_off = 0, w_len = 0;
+	char *plus, *slash;
+	size_t id_len = strcspn(e, "@");
+
+	if (id_len > elen)
+		id_len = elen;
+	if (id_len != name_len || strncasecmp(e, name, name_len) != 0)
+		return false;
+	if (id_len == elen)
+		return true;	// no @: any BAR
+
+	if (elen - id_len - 1 == 0 || elen - id_len - 1 >= sizeof(spec))
+		return false;
+	memcpy(spec, e + id_len + 1, elen - id_len - 1);
+
+	plus = strchr(spec, '+');
+	if (plus)
+		*plus++ = '\0';
+	if (kstrtouint(spec, 0, &want_bar) != 0 || want_bar != bar)
+		return false;
+	if (!plus)
+		return true;	// BAR only
+
+	slash = strchr(plus, '/');
+	if (!slash)
+		return false;
+	*slash++ = '\0';
+	if (kstrtou64(plus, 0, &w_off) != 0 || kstrtou64(slash, 0, &w_len) != 0 || w_len == 0)
+		return false;
+	return off >= w_off && len <= w_len && off - w_off <= w_len - len;
+}
+
+static bool p2p_pci_allowed(struct pci_dev *pdev, u32 bar, u64 off, u64 len)
+{
+	const char *name = pci_name(pdev);
+	size_t name_len = strlen(name);
+	bool allowed = false;
+	const char *p;
+
+	kernel_param_lock(THIS_MODULE);
+	p = p2p_pci_allow;
+	p += strspn(p, ",\n\t ");
+	while (*p && !allowed) {
+		size_t elen = strcspn(p, ",\n\t ");
+
+		allowed = p2p_entry_allows(p, elen, name, name_len, bar, off, len);
+		p += elen;
+		p += strspn(p, ",\n\t ");
+	}
+	kernel_param_unlock(THIS_MODULE);
+
+	return allowed;
+}
+
+long ioctl_map_pci_bar(struct chardev_private *priv,
+		       struct tenstorrent_map_pci_bar __user *arg)
+{
+	struct tenstorrent_map_pci_bar_in in;
+	struct tenstorrent_map_pci_bar_out out;
+	struct peer_resource_mapping *peer_mapping;
+	struct pci_dev *peer;
+	resource_size_t bar_len;
+	phys_addr_t phys_addr;
+	dma_addr_t mapping;
+	int ret;
+
+	memset(&in, 0, sizeof(in));
+	memset(&out, 0, sizeof(out));
+
+	if (copy_from_user(&in, &arg->in, sizeof(in)) != 0)
+		return -EFAULT;
+
+	if (in.flags != 0 || in.reserved != 0)
+		return -EINVAL;
+	if (in.bar_index >= PCI_STD_NUM_BARS)
+		return -EINVAL;
+	if (in.length == 0 || !PAGE_ALIGNED(in.length) || !PAGE_ALIGNED(in.bar_offset))
+		return -EINVAL;
+	if (in.pci_bus > 0xFF || in.pci_devfn > 0xFF)
+		return -EINVAL;
+
+	peer = pci_get_domain_bus_and_slot(in.pci_domain, in.pci_bus, in.pci_devfn);
+	if (!peer)
+		return -ENODEV;
+
+	// Endpoints only (no bridges), never a Tenstorrent device (MAP_PEER_BAR covers those), and only while the peer has
+	// a driver bound: an unbound device may be in D3 or reset, and posted writes to it end in AER on its root port.
+	if (peer->vendor == PCI_VENDOR_ID_TENSTORRENT || peer == priv->device->pdev ||
+	    peer->hdr_type != PCI_HEADER_TYPE_NORMAL || !peer->driver) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+
+	if (!capable(CAP_SYS_ADMIN)) {
+		// Unprivileged: only allowlisted device / BAR pairs, and at most p2p_pci_max_bytes per mapping (one page by
+		// default: e.g. an RDMA NIC's doorbell page).
+		if (!p2p_pci_allowed(peer, in.bar_index, in.bar_offset, in.length) || in.length > p2p_pci_max_bytes) {
+			ret = -EPERM;
+			goto err_put;
+		}
+	}
+
+	// a BAR that failed assignment keeps IORESOURCE_MEM with a bogus start: mapping it would expose host RAM
+	if (!(pci_resource_flags(peer, in.bar_index) & IORESOURCE_MEM) ||
+	    (pci_resource_flags(peer, in.bar_index) & (IORESOURCE_UNSET | IORESOURCE_DISABLED))) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+	bar_len = pci_resource_len(peer, in.bar_index);
+	if (in.bar_offset >= bar_len || in.length > bar_len - in.bar_offset) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+	phys_addr = pci_resource_start(peer, in.bar_index) + in.bar_offset;
+
+	peer_mapping = kzalloc(sizeof(*peer_mapping), GFP_KERNEL_ACCOUNT);
+	if (!peer_mapping) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+
+	mutex_lock(&priv->mutex);
+
+	mapping = dma_map_resource(&priv->device->pdev->dev, phys_addr, in.length, DMA_BIDIRECTIONAL, 0);
+	ret = dma_mapping_error(&priv->device->pdev->dev, mapping);
+	if (ret != 0)
+		goto err_unlock;
+
+	peer_mapping->mapped_address = mapping;
+	peer_mapping->size = in.length;
+	peer_mapping->peer_pdev = peer;	// keeps the reference taken by pci_get_domain_bus_and_slot
+
+	out.dma_address = mapping;
+	if (copy_to_user(&arg->out, &out, sizeof(out)) != 0) {
+		ret = -EFAULT;
+		goto err_dma_unmap;
+	}
+
+	list_add(&peer_mapping->list, &priv->peer_mappings);
+	mutex_unlock(&priv->mutex);
+
+	dev_info_ratelimited(&priv->device->pdev->dev, "mapped %s BAR%u [0x%llx, +0x%llx) (phys %pa) for P2P at dma 0x%llx\n",
+		 pci_name(peer), in.bar_index, in.bar_offset, in.length, &phys_addr, (u64)mapping);
+	return 0;
+
+err_dma_unmap:
+	dma_unmap_resource(&priv->device->pdev->dev, mapping, in.length, DMA_BIDIRECTIONAL, 0);
+err_unlock:
+	mutex_unlock(&priv->mutex);
+	kfree(peer_mapping);
+err_put:
+	pci_dev_put(peer);
 	return ret;
 }
 
@@ -1844,6 +2013,8 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 
 	list_for_each_entry_safe(peer_mapping, tmp_peer_mapping, &priv->peer_mappings, list) {
 		dma_unmap_resource(&priv->device->pdev->dev, peer_mapping->mapped_address, peer_mapping->size, DMA_BIDIRECTIONAL, 0);
+		if (peer_mapping->peer_pdev)
+			pci_dev_put(peer_mapping->peer_pdev);
 
 		list_del(&peer_mapping->list);
 		kfree(peer_mapping);

@@ -64,6 +64,18 @@ MODULE_PARM_DESC(fw_log_level,
 		 "Maximum firmware log level forwarded to the kernel log: "
 		 "1=error, 2=warning, 3=info, 4=debug (default=2).");
 
+char p2p_pci_allow[P2P_PCI_ALLOW_LEN] = "";
+module_param_string(p2p_pci_allow, p2p_pci_allow, sizeof(p2p_pci_allow), 0644);
+MODULE_PARM_DESC(p2p_pci_allow,
+		 "Non-Tenstorrent PCI BAR windows unprivileged users may map for peer-to-peer access "
+		 "(TENSTORRENT_IOCTL_MAP_PCI_BAR): comma-separated DDDD:BB:DD.F[@BAR[+OFF/LEN]], "
+		 "e.g. 0000:c9:00.0@2+0x20000/0x10000. Empty: CAP_SYS_ADMIN only.");
+
+ulong p2p_pci_max_bytes = PAGE_SIZE;
+module_param(p2p_pci_max_bytes, ulong, 0644);
+MODULE_PARM_DESC(p2p_pci_max_bytes,
+		 "Largest window an unprivileged TENSTORRENT_IOCTL_MAP_PCI_BAR may map (default: one page).");
+
 uint idle_power_down_grace_ms = 5000;
 module_param(idle_power_down_grace_ms, uint, 0644);
 MODULE_PARM_DESC(idle_power_down_grace_ms,

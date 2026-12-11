@@ -1930,3 +1930,146 @@ void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev)
 	}
 	mutex_unlock(&tt_dev->chardev_mutex);
 }
+
+// --- Block IO ----------------------------------------------------------------
+
+// Bounds the page array of one request.
+#define NOC_BLOCK_IO_MAX_LEN	(64ull << 20)
+#define NOC_BLOCK_IO_ALIGN	8u
+// The engine is polled without sleeping interruptibly and with reset_rwsem
+// held shared, so a transfer's deadline bounds how long a reset or removal
+// (and, the rwsem being writer-fair, every ioctl behind it) can be held up.
+// Ten minutes because emulation needs it: ZeBu moved 28 KiB/s host to device
+// (measured 2026-12-10), which makes one 4 MiB engine transfer about 150 s.
+#define NOC_BLOCK_IO_MAX_TIMEOUT_MS	600000u
+
+// Move data between a user buffer and a device address with the device's DMA
+// engine. This file owns the buffer: pin it, map it for the device, hand it to
+// the device class, and release it afterwards. The class op does the hardware
+// side. A buffer is only left pinned and mapped when the class says the engine
+// may still be running, because unpinning then risks a write to freed memory.
+long ioctl_noc_block_io(struct chardev_private *priv,
+			struct tenstorrent_noc_block_io __user *arg)
+{
+	const u32 dir_flags = TENSTORRENT_NOC_BLOCK_IO_READ | TENSTORRENT_NOC_BLOCK_IO_WRITE;
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct tenstorrent_noc_block_io data = {0};
+	struct sg_table dma = {};
+	struct page **pages;
+	enum dma_data_direction dir;
+	unsigned long start, nr_pages;
+	unsigned int offset, gup_flags;
+	bool to_device, leak = false;
+	int pinned;
+	long ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	if (!tt_dev->dev_class->noc_block_io)
+		return -EOPNOTSUPP;
+
+	// dma_set_mask() failed at probe: no address handed to the engine could
+	// be trusted to be reachable by it.
+	if (!tt_dev->dma_capable)
+		return -EOPNOTSUPP;
+
+	if (copy_from_user(&data, arg, sizeof(data)) != 0)
+		return -EFAULT;
+
+	if (data.argsz != sizeof(data) || data.reserved0)
+		return -EINVAL;
+
+	if (data.timeout_ms > NOC_BLOCK_IO_MAX_TIMEOUT_MS)
+		return -EINVAL;
+
+	if ((data.flags & ~dir_flags) || hweight32(data.flags & dir_flags) != 1)
+		return -EINVAL;
+
+	if (data.len == 0 || data.len > NOC_BLOCK_IO_MAX_LEN ||
+	    !IS_ALIGNED(data.len, NOC_BLOCK_IO_ALIGN) ||
+	    !IS_ALIGNED(data.addr, NOC_BLOCK_IO_ALIGN) ||
+	    !IS_ALIGNED(data.user_addr, NOC_BLOCK_IO_ALIGN))
+		return -EINVAL;
+
+	if (data.addr > (1ull << 52) - data.len)
+		return -EINVAL;
+
+	if (data.user_addr + data.len < data.user_addr)
+		return -EFAULT;
+
+	to_device = data.flags & TENSTORRENT_NOC_BLOCK_IO_WRITE;
+	// Reading from the device means the device writes the user's pages.
+	gup_flags = to_device ? 0 : FOLL_WRITE;
+	// Whole pages are mapped but the request may cover only part of the first
+	// and last. If the mapping is bounced (swiotlb), DMA_FROM_DEVICE copies the
+	// whole bounce page back on unmap, and on kernels that do not prefill the
+	// bounce buffer that replaces the bytes around the request with stale kernel
+	// memory. BIDIRECTIONAL copies the page in first, as PIN_PAGES does.
+	dir = to_device ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
+
+	offset = offset_in_page(data.user_addr);
+	start = data.user_addr - offset;
+	nr_pages = DIV_ROUND_UP((unsigned long)offset + data.len, PAGE_SIZE);
+
+	pages = vzalloc(nr_pages * sizeof(struct page *));
+	if (!pages)
+		return -ENOMEM;
+
+	// As in PIN_PAGES: pinning can take unbounded time and needs nothing from
+	// the device, so do not hold reset_rwsem across it.
+	up_read(&tt_dev->reset_rwsem);
+	pinned = pin_user_pages_fast_longterm(start, nr_pages, gup_flags, pages);
+	down_read(&tt_dev->reset_rwsem);
+
+	if (pinned < 0) {
+		ret = pinned;
+		goto err_vfree_pages;
+	}
+	if ((unsigned long)pinned != nr_pages) {
+		ret = -EFAULT;
+		goto err_unpin_pages;
+	}
+
+	// A reset or remove may have happened while reset_rwsem was dropped.
+	ret = tt_cdev_ioctl_check(priv, TENSTORRENT_IOCTL_NOC_BLOCK_IO);
+	if (ret)
+		goto err_unpin_pages;
+
+	if (!alloc_chained_sgt_for_pages(&dma, pages, nr_pages)) {
+		ret = -ENOMEM;
+		goto err_unpin_pages;
+	}
+
+	ret = dma_map_sgtable(&tt_dev->pdev->dev, &dma, dir, 0);
+	if (ret)
+		goto err_free_sgt;
+
+	ret = tt_dev->dev_class->noc_block_io(tt_dev, &data, &dma, offset, &leak);
+
+	if (leak) {
+		dev_err(&tt_dev->pdev->dev,
+			"block IO: engine may still be running; leaking %lu pinned pages\n",
+			nr_pages);
+	} else {
+		dma_unmap_sgtable(&tt_dev->pdev->dev, &dma, dir, 0);
+		free_chained_sgt(&dma);
+		unpin_user_pages_dirty_lock(pages, nr_pages, !to_device);
+		vfree(pages);
+	}
+
+	// Report progress even on failure; it says how far the transfer got.
+	if (copy_to_user(&arg->bytes_done, &data.bytes_done, sizeof(data.bytes_done)) != 0 && !ret)
+		ret = -EFAULT;
+
+	return ret;
+
+err_free_sgt:
+	free_chained_sgt(&dma);
+err_unpin_pages:
+	if (pinned > 0)
+		unpin_user_pages_dirty_lock(pages, pinned, false);
+err_vfree_pages:
+	vfree(pages);
+	return ret;
+}

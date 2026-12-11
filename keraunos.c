@@ -7,6 +7,8 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
+#include <linux/moduleparam.h>
+#include <linux/scatterlist.h>
 #include <linux/pci.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
@@ -15,6 +17,7 @@
 
 #include "keraunos.h"
 #include "module.h"
+#include "sg_helpers.h"
 #include "tlb.h"
 
 // --- TLBAppIn0 (BAR0) geometry ----------------------------------------------
@@ -34,6 +37,10 @@
 // hand the rest to userspace through the TLB allocator.
 #define APPIN0_FIRST_FREE_ENTRY	164
 #define KERNEL_APPIN0_ENTRY	APPIN0_FIRST_FREE_ENTRY
+// The block IO DMA engine reaches device memory through its own entry: a
+// transfer lasts far longer than the scalar path's spinlocked access.
+#define KERNEL_DMA_APPIN0_ENTRY	(APPIN0_FIRST_FREE_ENTRY + 1)
+#define KERNEL_RESERVED_APPIN0_ENTRIES	(APPIN0_FIRST_FREE_ENTRY + 2)
 
 // --- TLBSysIn0 (BAR2) bootstrap ---------------------------------------------
 // BAR2 offset = (sysin0_entry << 14) | within_16KB_window. Bring-up programs
@@ -45,6 +52,10 @@
 #define SYSIN0_TLBCFG_ENTRY	1
 #define SYSIN0_APPIN0_ENTRY	2
 #define KERNEL_SYSIN0_ENTRY	13
+// Aperture onto the PCIe DMA engine registers for block IO. Bring-up leaves
+// this entry alone, and it is below the write-combining entries that staging
+// owns; it is programmed on every block IO call.
+#define KERNEL_DMA_SYSIN0_ENTRY	14
 #define TLBCFG_SYSIN0_OFFSET	0x3000
 #define APPIN0_BANK_STRIDE	0x1000	// distance between APPIN00..APPIN03 banks
 #define TLB_CFG_ENTRY_SIZE	0x40	// 64 bytes per TLB config entry
@@ -384,11 +395,15 @@ static bool keraunos_init(struct tenstorrent_device *tt_dev)
 	// and the kernel's scalar KLA aperture must live in the UC half.
 	BUILD_BUG_ON(!IS_ALIGNED(KERAUNOS_BAR2_WC_OFFSET, PAGE_SIZE));
 	BUILD_BUG_ON(KERNEL_SYSIN0_ENTRY >= KERAUNOS_BAR2_WC_FIRST_ENTRY);
+	// So must the DMA engine's register aperture: keraunos_noc_block_io()
+	// only checks that the uncached mapping exists.
+	BUILD_BUG_ON(KERNEL_DMA_SYSIN0_ENTRY >= KERAUNOS_BAR2_WC_FIRST_ENTRY);
 
 	dev_info(&pdev->dev, "Keraunos init_device\n");
 
 	spin_lock_init(&kd->kernel_tlb_lock);
 	mutex_init(&kd->staging_mutex);
+	mutex_init(&kd->dma_mutex);
 
 	// Map BAR2 (control plane) in two pieces: the uncached low part, through
 	// which we reprogram TLB config via SysIn0, and the write-combining top
@@ -425,11 +440,11 @@ static bool keraunos_init(struct tenstorrent_device *tt_dev)
 
 	// Reserve bring-up's static entries along with the kernel's own scalar
 	// window, so the TLB allocator never hands any of them to userspace.
-	bitmap_set(tt_dev->tlbs, 0, APPIN0_FIRST_FREE_ENTRY + 1);
+	bitmap_set(tt_dev->tlbs, 0, KERNEL_RESERVED_APPIN0_ENTRIES);
 
-	if (usable_windows > APPIN0_FIRST_FREE_ENTRY + 1)
+	if (usable_windows > KERNEL_RESERVED_APPIN0_ENTRIES)
 		dev_info(&pdev->dev, "Keraunos: %u TLB windows for userspace\n",
-			 usable_windows - (APPIN0_FIRST_FREE_ENTRY + 1));
+			 usable_windows - KERNEL_RESERVED_APPIN0_ENTRIES);
 	else
 		dev_warn(&pdev->dev,
 			 "Keraunos: BAR0 (0x%llx) exposes no TLB windows past bring-up's\n",
@@ -442,7 +457,11 @@ static void keraunos_log_boot_state(struct tenstorrent_device *tt_dev);
 
 static bool keraunos_init_hardware(struct tenstorrent_device *tt_dev)
 {
+	struct keraunos_device *kd = tt_dev_to_keraunos_dev(tt_dev);
+
 	keraunos_log_boot_state(tt_dev);
+	// A reset puts the DMA engine back in its power-on state.
+	kd->hdma_wedged = false;
 	return true;
 }
 
@@ -750,6 +769,284 @@ static int keraunos_set_power_state(struct tenstorrent_device *tt_dev,
 	return 0;
 }
 
+// --- Block IO through the PCIe DMA engine (DesignWare HDMA) -------------------
+// The engine's register block is SMN/KLA 0x1843_0000 (DBI + 0x38_0000, HDMA v0
+// layout). Channel n is at 0x200 * n; its read (host to device) channel is at
+// +0x100 from the write (device to host) one. The engine addresses device
+// memory by BAR0 offset, i.e. through the AppIn0 table, so a transfer points the
+// kernel's DMA AppIn0 entry at the target window and gives the engine an offset
+// into that entry's BAR0 range.
+//
+// Completion is polled. INT_STAT only latches STOP/ABORT when the channel's
+// local interrupt enables are on, and those drive edma_int into the SMC's
+// interrupt controller (a level that the SMC firmware cannot clear), so they
+// are left off. Without them a finished transfer reads as: channel stopped, no
+// bytes left. Stopped with bytes left for a few polls in a row is an abort.
+#define HDMA_KLA		0x18430000ull
+#define HDMA_CH_STRIDE		0x200u
+#define HDMA_RD_OFFSET		0x100u
+#define HDMA_MAX_CHANNELS	4u
+#define HDMA_MAX_XFER		(4u << 20)	// the firmware's own limit; hardware limit unconfirmed
+
+#define HDMA_CH_EN		0x00u
+#define HDMA_DOORBELL		0x04u
+#define HDMA_XFER_SIZE		0x1Cu
+#define HDMA_SAR_LO		0x20u
+#define HDMA_SAR_HI		0x24u
+#define HDMA_DAR_LO		0x28u
+#define HDMA_DAR_HI		0x2Cu
+#define HDMA_CONTROL1		0x34u
+#define HDMA_CH_STAT		0x80u
+#define HDMA_INT_STAT		0x84u
+#define HDMA_INT_SETUP		0x88u
+#define HDMA_INT_CLEAR		0x8Cu
+
+#define HDMA_INT_STOP		BIT(0)
+#define HDMA_INT_WATERMARK	BIT(1)
+#define HDMA_INT_ABORT		BIT(2)
+#define HDMA_DB_START		1u
+#define HDMA_DB_STOP		2u
+#define HDMA_CH_STAT_MASK	3u
+#define HDMA_CH_STAT_STOPPED	3u
+#define HDMA_CH_STAT_ABORTED	2u
+
+#define HDMA_ABORT_POLLS	20u	// consecutive stopped-with-bytes-left polls
+#define HDMA_SPIN_POLLS		8u 	// poll without sleeping this many times
+#define HDMA_STOP_WAIT_MS	100u
+#define HDMA_STOP_MIN_POLLS	4u
+#define BLOCK_IO_DEFAULT_TIMEOUT_MS	2000u
+
+// Channel 3 stays clear of channel 0, which the firmware's DMA test uses.
+static unsigned int keraunos_hdma_channel = 3;
+module_param_named(keraunos_hdma_channel, keraunos_hdma_channel, uint, 0444);
+MODULE_PARM_DESC(keraunos_hdma_channel, "Keraunos PCIe DMA engine channel used for block IO (0-3, default 3)");
+
+// Test knob: cap one engine transfer, so that small requests exercise the
+// splitting loop.
+static unsigned int keraunos_hdma_max_xfer = HDMA_MAX_XFER;
+module_param_named(keraunos_hdma_max_xfer, keraunos_hdma_max_xfer, uint, 0444);
+MODULE_PARM_DESC(keraunos_hdma_max_xfer, "Testing only: split block IO into pieces of at most this many bytes (multiple of 8, default 4 MiB)");
+
+// Test knob: OR this routing nibble into bits 63:60 of the engine's local
+// address. Nibble 2 is reserved and makes the local access fail, which aborts
+// the channel. Used only to exercise the abort path.
+static unsigned int keraunos_hdma_test_nibble;
+module_param_named(keraunos_hdma_test_nibble, keraunos_hdma_test_nibble, uint, 0444);
+MODULE_PARM_DESC(keraunos_hdma_test_nibble, "Testing only: routing nibble ORed into the HDMA local address (default 0)");
+
+// Registers restored after a transfer; CH_EN first so the channel is disabled
+// before the rest are put back.
+static const u32 hdma_saved_regs[] = {
+	HDMA_CH_EN, HDMA_CONTROL1, HDMA_INT_SETUP, HDMA_XFER_SIZE,
+	HDMA_SAR_LO, HDMA_SAR_HI, HDMA_DAR_LO, HDMA_DAR_HI,
+};
+
+// Not running: stopped (3) or aborted (2). The engine reports an abort in
+// CH_STAT even when INT_STAT does not latch it (local interrupt enables off).
+static bool hdma_stopped(u8 __iomem *ch)
+{
+	u32 st = readl(ch + HDMA_CH_STAT) & HDMA_CH_STAT_MASK;
+
+	return st == HDMA_CH_STAT_STOPPED || st == HDMA_CH_STAT_ABORTED;
+}
+
+// Run one block-mode transfer on a channel. Returns 0 when it finished, -EIO if
+// the engine aborted, -ETIMEDOUT if the deadline passed. Sets *wedged if the
+// channel would not stop after a timeout, so it may still touch memory.
+static int keraunos_hdma_xfer(struct tenstorrent_device *tt_dev, u8 __iomem *ch,
+			      u64 sar, u64 dar, u32 len, unsigned long deadline,
+			      bool *wedged)
+{
+	u32 save[ARRAY_SIZE(hdma_saved_regs)];
+	unsigned int i, polls = 0, stuck = 0;
+	u32 int_setup = 0;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(hdma_saved_regs); i++) {
+		save[i] = readl(ch + hdma_saved_regs[i]);
+		if (hdma_saved_regs[i] == HDMA_INT_SETUP)
+			int_setup = save[i];
+	}
+
+	// Stale status off, channel on, STOP and ABORT unmasked in the status
+	// register; the local interrupt enables are left as they were (off).
+	writel(HDMA_INT_STOP | HDMA_INT_WATERMARK | HDMA_INT_ABORT, ch + HDMA_INT_CLEAR);
+	writel(1, ch + HDMA_CH_EN);
+	writel(int_setup & ~(HDMA_INT_STOP | HDMA_INT_ABORT), ch + HDMA_INT_SETUP);
+	writel(0, ch + HDMA_CONTROL1);	// block mode
+	writel(len, ch + HDMA_XFER_SIZE);
+	writel(lower_32_bits(sar), ch + HDMA_SAR_LO);
+	writel(upper_32_bits(sar), ch + HDMA_SAR_HI);
+	writel(lower_32_bits(dar), ch + HDMA_DAR_LO);
+	writel(upper_32_bits(dar), ch + HDMA_DAR_HI);
+	writel(HDMA_DB_START, ch + HDMA_DOORBELL);
+
+	for (;;) {
+		u32 ist = readl(ch + HDMA_INT_STAT);
+		u32 left = readl(ch + HDMA_XFER_SIZE);
+		// Read once, and after XFER_SIZE: sampled the other way round, a
+		// channel that aborts between the two reads would show as still
+		// running with a stale byte count.
+		u32 st = readl(ch + HDMA_CH_STAT) & HDMA_CH_STAT_MASK;
+
+		if (ist & HDMA_INT_ABORT) {
+			ret = -EIO;
+			break;
+		}
+		if (ist & HDMA_INT_STOP) {
+			ret = 0;
+			break;
+		}
+		if (st == HDMA_CH_STAT_ABORTED) {
+			ret = -EIO;
+			break;
+		}
+		if (st == HDMA_CH_STAT_STOPPED) {
+			if (left == 0) {
+				ret = 0;
+				break;
+			}
+			if (++stuck >= HDMA_ABORT_POLLS) {
+				ret = -EIO;
+				break;
+			}
+		} else {
+			stuck = 0;
+		}
+		if (time_after(jiffies, deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		if (++polls > HDMA_SPIN_POLLS)
+			usleep_range(20, 100);
+	}
+
+	if (ret == -EIO)
+		dev_warn(&tt_dev->pdev->dev,
+			 "Keraunos HDMA: transfer aborted (SAR 0x%llx DAR 0x%llx len %u, INT_STAT 0x%x)\n",
+			 sar, dar, len, readl(ch + HDMA_INT_STAT));
+
+	if (ret == -ETIMEDOUT) {
+		unsigned long stop_by = jiffies + msecs_to_jiffies(HDMA_STOP_WAIT_MS);
+
+		dev_warn(&tt_dev->pdev->dev,
+			 "Keraunos HDMA: transfer timed out (SAR 0x%llx DAR 0x%llx len %u, CH_STAT 0x%x INT_STAT 0x%x XFER_SIZE %u); stopping the channel\n",
+			 sar, dar, len, readl(ch + HDMA_CH_STAT), readl(ch + HDMA_INT_STAT),
+			 readl(ch + HDMA_XFER_SIZE));
+		writel(HDMA_DB_STOP, ch + HDMA_DOORBELL);
+		// Poll at least a few times whatever the clock says: one MMIO
+		// round trip can outlast HDMA_STOP_WAIT_MS on an emulator, and
+		// giving up before the first read would report a false wedge.
+		for (i = 0; !hdma_stopped(ch) &&
+			    (time_before(jiffies, stop_by) || i < HDMA_STOP_MIN_POLLS); i++)
+			usleep_range(100, 500);
+		if (!hdma_stopped(ch)) {
+			dev_err(&tt_dev->pdev->dev,
+				"Keraunos HDMA: channel did not stop; block IO disabled until reset\n");
+			*wedged = true;
+			return ret;	// leave the registers alone
+		}
+	}
+
+	writel(HDMA_INT_STOP | HDMA_INT_WATERMARK | HDMA_INT_ABORT, ch + HDMA_INT_CLEAR);
+	for (i = 0; i < ARRAY_SIZE(hdma_saved_regs); i++)
+		writel(save[i], ch + hdma_saved_regs[i]);
+	return ret;
+}
+
+static int keraunos_noc_block_io(struct tenstorrent_device *tt_dev,
+				 struct tenstorrent_noc_block_io *args,
+				 struct sg_table *dma, unsigned int offset,
+				 bool *leak_pages)
+{
+	struct keraunos_device *kd = tt_dev_to_keraunos_dev(tt_dev);
+	const bool to_device = args->flags & TENSTORRENT_NOC_BLOCK_IO_WRITE;
+	const u32 timeout_ms = args->timeout_ms ? args->timeout_ms : BLOCK_IO_DEFAULT_TIMEOUT_MS;
+	u64 dev_addr = args->addr, remaining = args->len;
+	u64 skip = offset;
+	struct scatterlist *sg;
+	u8 __iomem *ch;
+	unsigned int i;
+	int ret = 0;
+
+	u32 max_xfer = keraunos_hdma_max_xfer;
+
+	if (max_xfer < 8 || max_xfer > HDMA_MAX_XFER || (max_xfer & 7))
+		max_xfer = HDMA_MAX_XFER;
+	if (keraunos_hdma_channel >= HDMA_MAX_CHANNELS)
+		return -EINVAL;
+	if (!kd->bar2)
+		return -ENODEV;
+
+	if (mutex_lock_interruptible(&kd->dma_mutex))
+		return -EINTR;
+
+	if (kd->hdma_wedged) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	// Aperture onto the engine registers; programmed every call so a reset
+	// that cleared the TLBs cannot leave it stale.
+	keraunos_program_sysin0(kd, KERNEL_DMA_SYSIN0_ENTRY, HDMA_KLA);
+	ch = keraunos_sysin0_window(kd, KERNEL_DMA_SYSIN0_ENTRY) +
+	     keraunos_hdma_channel * HDMA_CH_STRIDE + (to_device ? HDMA_RD_OFFSET : 0);
+
+	for_each_sgtable_dma_sg(dma, sg, i) {
+		u64 seg_addr = sg_dma_address(sg);
+		u64 seg_len = sg_dma_len(sg);
+
+		if (skip >= seg_len) {
+			skip -= seg_len;
+			continue;
+		}
+		seg_addr += skip;
+		seg_len -= skip;
+		skip = 0;
+
+		while (seg_len && remaining) {
+			u64 window_left = APPIN0_WINDOW_SIZE - (dev_addr & APPIN0_WINDOW_MASK);
+			u32 chunk = min_t(u64, min_t(u64, seg_len, remaining),
+					  min_t(u64, window_left, max_xfer));
+			u64 local = ((u64)KERNEL_DMA_APPIN0_ENTRY << APPIN0_WINDOW_SHIFT) |
+				    (dev_addr & APPIN0_WINDOW_MASK);
+			bool wedged = false;
+
+			local |= (u64)(keraunos_hdma_test_nibble & 0xf) << 60;
+
+			keraunos_program_appin0(kd, KERNEL_DMA_APPIN0_ENTRY, dev_addr, 0);
+			ret = keraunos_hdma_xfer(tt_dev, ch,
+						 to_device ? seg_addr : local,
+						 to_device ? local : seg_addr,
+						 chunk,
+						 jiffies + msecs_to_jiffies(timeout_ms),
+						 &wedged);
+			if (wedged) {
+				kd->hdma_wedged = true;
+				*leak_pages = true;
+			}
+			if (ret)
+				goto out_unlock;
+
+			cond_resched();	// MMIO can be slow (emulation); do not trip the soft-lockup watchdog
+			args->bytes_done += chunk;
+			dev_addr += chunk;
+			seg_addr += chunk;
+			seg_len -= chunk;
+			remaining -= chunk;
+		}
+		if (!remaining)
+			break;
+	}
+
+	if (remaining)
+		ret = -EINVAL;	// the buffer was shorter than len; cannot happen after a successful pin
+
+out_unlock:
+	mutex_unlock(&kd->dma_mutex);
+	return ret;
+}
+
 struct tenstorrent_device_class keraunos_class = {
 	.name = "Keraunos",
 	.instance_size = sizeof(struct keraunos_device),
@@ -772,4 +1069,5 @@ struct tenstorrent_device_class keraunos_class = {
 	.kla_read = keraunos_kla_read,
 	.kla_write = keraunos_kla_write,
 	.stage_bundle = keraunos_stage_bundle,
+	.noc_block_io = keraunos_noc_block_io,
 };

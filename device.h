@@ -152,6 +152,12 @@ struct tenstorrent_device_class {
 	// Development-only bundle staging (TENSTORRENT_IOCTL_DEV_STAGE_BUNDLE).
 	// args is already validated; the op fills in args->boot_state.
 	int (*stage_bundle)(struct tenstorrent_device *ttdev, struct tenstorrent_stage_bundle *args);
+	// Move args->len bytes between the DMA-mapped user buffer (dma, starting
+	// offset bytes into its first segment) and device address args->addr.
+	// Sets *leak_pages if the engine may still be running, in which case the
+	// caller must not unmap or unpin the buffer.
+	int (*noc_block_io)(struct tenstorrent_device *ttdev, struct tenstorrent_noc_block_io *args,
+			    struct sg_table *dma, unsigned int offset, bool *leak_pages);
 	int (*csm_read32)(struct tenstorrent_device *ttdev, u64 addr, u32 *value);
 	int (*csm_write32)(struct tenstorrent_device *ttdev, u64 addr, u32 value);
 	int (*arc_msg_locate_queue)(struct tenstorrent_device *ttdev, u32 *queue_base, u32 *num_entries);

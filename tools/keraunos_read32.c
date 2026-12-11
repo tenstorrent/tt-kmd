@@ -128,16 +128,18 @@ static const struct reg_target sweep_targets[] = {
 // cpu_ctrl SCRATCH bank, with no SIM or SMC/SEP-coordination semantics, so it
 // is plain RW storage that is safe to clobber and restore.
 //
-// Do NOT add cpu_ctrl SCRATCH registers here. The host-side JTAG bring-up test
-// (chippy .../smc/ker_load_fw/ker_load_fw_test.cpp) polls the cpu_ctrl scratch
-// bank and exits its run loop when scratch[0]==0xACAFACA1/0xdeadbeef or
-// scratch[1]==0xDEADBEEF. When that test process exits, the AXI/PCIe proxy that
-// keeps the QEMU link alive tears down, and the next host access times out
-// ("Timeout while waiting for PCI Completion"). Writing 0xDEADBEEF into cpu_ctrl
+// Do NOT add cpu_ctrl SCRATCH registers here. On emulation the host-side
+// firmware loader polls the cpu_ctrl scratch bank and decides pass, fail or
+// trap from it (chippy's load_fw_verify_scratch.py; before chippy a92fa345c
+// the C++ ker_load_fw test, which left its run loop on
+// scratch[0]==0xACAFACA1/0xdeadbeef or scratch[1]==0xDEADBEEF). The emulated
+// chip only advances while that loader is connected and polling, so when a
+// value written here makes it exit, the next host access times out ("Timeout
+// while waiting for PCI Completion"). Writing 0xDEADBEEF into cpu_ctrl
 // SCRATCH_1 did exactly this and wedged the emulator. (These regs also carry
 // SIM / SMC<->SEP-coordination semantics per smc_scratchpad.h.) The cold scratch
-// bank is a separate block the test does not watch. Each reg is restored to its
-// original value after the test.
+// bank is a separate block the loader does not watch. Each reg is restored to
+// its original value after the test.
 static const struct reg_target wtest_targets[] = {
 	{ SMC_COLD_SCRATCH(1), 0, "SMC cold SCRATCH_1" },
 	{ SMC_COLD_SCRATCH(2), 0, "SMC cold SCRATCH_2" },

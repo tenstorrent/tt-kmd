@@ -35,12 +35,19 @@
 // kept working. The PCIe mgmt SMN firewall (0x1805_0000) reads all-ones over
 // BAR2 and has not been tested.
 //
-// SAFETY (emulation): the SMC runs bring-up firmware out of this SRAM
-// (reset vector 0xC006_0000 = KLA 0x0806_0000). Code, data, stacks and heap
+// SAFETY (emulation): the SMC runs bring-up firmware out of this SRAM. Where
+// the image starts depends on the firmware: chippy's pcie_bringup was linked
+// at 0xC006_0000 (KLA 0x0806_0000) up to 98cffc9c and is linked at
+// 0xC006_6400 from a92fa345c on, where code, data, stack and heap end near
+// 0xC008_D400 (about 180 KiB into the SPM). Code, data, stacks and heap
 // grow up from the bottom; fw_params, the uRP mailbox, H2D staging and the
 // log buffer sit in the top ~25 KiB and are polled by the host harness.
 // The default test word is at 512 KiB, the middle of the 1 MiB SPM, and the
 // tool refuses to write anywhere that does not read back as zero first.
+// Other tools that use SMC SRAM as scratch (the DMA tests write their
+// patterns from 0x080E_0000 up) leave it non-zero: run this tool before them
+// in a session, or give it another word with -a (0x0813_0000 is clear of
+// both the firmware and those tests).
 // Sentinel values the harness watches for (0xA111600D, 0xACAFACA1,
 // 0xDEADBEEF) are never written. A denied posted write is dropped by the
 // fabric; the PCIe controller may log an error for it.

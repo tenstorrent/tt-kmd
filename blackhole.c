@@ -12,6 +12,7 @@
 #include <linux/io-64-nonatomic-lo-hi.h>
 
 #include "blackhole.h"
+#include "chardev.h"
 #include "pcie.h"
 #include "module.h"
 #include "msgqueue.h"
@@ -80,6 +81,22 @@
 #define ARC_BOOT_STATUS_HW_INIT_STARTED 1
 #define ARC_ERROR_STATUS0 RESET_SCRATCH(4)
 #define ARC_ERROR_STATUS0_CABLE_FAULT BIT(1)
+
+// Firmware event ring, found through TELEMETRY_EVENT_RING_ADDR: a 32-byte
+// header, then num_entries records of entry_size bytes.  Firmware appends at
+// wptr and we read from rptr, both free-running; record s is in entry
+// s % num_entries.  overflow counts records firmware dropped when full.
+#define EVENT_RING_MAGIC 0x54455652	// "TEVR"
+#define EVENT_RING_VERSION 1
+#define EVENT_RING_VERSION_OFFSET 4
+#define EVENT_RING_ENTRY_SIZE_OFFSET 8
+#define EVENT_RING_NUM_ENTRIES_OFFSET 12
+#define EVENT_RING_WPTR_OFFSET 16
+#define EVENT_RING_RPTR_OFFSET 20	// The one field we write
+#define EVENT_RING_OVERFLOW_OFFSET 24
+#define EVENT_RING_HEADER_SIZE 32
+#define EVENT_RING_RECORD_WORDS 8	// seq, type | source << 16, cause, data[3], timestamp lo, hi
+#define EVENTS_RETRY_MS 10	// Retry a drain this soon if reset_rwsem was busy
 
 // Sub-commands carried in byte 1 of the ARC_MSG_TYPE_FW_LOG header.
 #define FW_LOG_SUBCMD_SETUP   0x1
@@ -660,9 +677,257 @@ bool fw_log_hw_release(void *hw_ctx)
 	return arc_msg_send_sync(&bh->tt, &msg) == 0;
 }
 
+// Look up the CSM address of the firmware's event ring.  Firmware reports
+// that device events are enabled in its active feature flags, and publishes
+// the ring exactly then.  Returns false if it has no ring for us: it is too
+// old, or events are disabled in its firmware table.  This walks the whole
+// tag table, so it is only for discovery.
+static bool blackhole_events_locate(struct blackhole_device *bh, u32 *addr)
+{
+	// Sorted by tag, as the lookup needs.
+	struct telem_cache_entry tags[] = {
+		{ .tag_id = TELEMETRY_FW_ACTIVE_CONFIG_0, .address = TELEM_ADDR_INVALID },
+		{ .tag_id = TELEMETRY_EVENT_RING_ADDR, .address = TELEM_ADDR_INVALID },
+	};
+	u32 active_config;
+
+	if (blackhole_populate_telemetry_cache(&bh->tt, tags, ARRAY_SIZE(tags)))
+		return false;
+
+	if (tags[0].address == TELEM_ADDR_INVALID || tags[1].address == TELEM_ADDR_INVALID)
+		return false;
+
+	if (csm_read32(bh, tags[0].address, &active_config) || !(active_config & TELEMETRY_FEATURE_DEVICE_EVENTS))
+		return false;
+
+	return csm_read32(bh, tags[1].address, addr) == 0;
+}
+
+static u32 event_ring_read32(struct blackhole_device *bh, u32 offset)
+{
+	return noc_read32(bh, ARC_X, ARC_Y, bh->event_ring_addr + offset, 0);
+}
+
+// A device that no longer responds reads all-ones, which is not the magic.
+static bool event_ring_present(struct blackhole_device *bh)
+{
+	return event_ring_read32(bh, 0) == EVENT_RING_MAGIC;
+}
+
+// Release entries up to rptr to firmware.
+static void event_ring_set_rptr(struct blackhole_device *bh, u32 rptr)
+{
+	bh->event_ring_rptr = rptr;
+	noc_write32(bh, ARC_X, ARC_Y, bh->event_ring_addr + EVENT_RING_RPTR_OFFSET, rptr, 0);
+}
+
+// Find the firmware's event ring.  Records firmware published before we found
+// it, such as errors at boot, are read on the first drain.  The caller has
+// stopped blackhole_events_work.
+static void blackhole_events_discover(struct blackhole_device *bh)
+{
+	struct tenstorrent_device *tt_dev = &bh->tt;
+	u32 addr, version, entry_size, num_entries, rptr, wptr, overflow;
+
+	bh->event_ring_addr = 0;
+	tt_dev->events_fw_attached = false;
+
+	if (!blackhole_events_locate(bh, &addr))
+		return;
+
+	if (!is_range_within_csm(addr, EVENT_RING_HEADER_SIZE))
+		return;
+
+	version = noc_read32(bh, ARC_X, ARC_Y, addr + EVENT_RING_VERSION_OFFSET, 0);
+	entry_size = noc_read32(bh, ARC_X, ARC_Y, addr + EVENT_RING_ENTRY_SIZE_OFFSET, 0);
+	num_entries = noc_read32(bh, ARC_X, ARC_Y, addr + EVENT_RING_NUM_ENTRIES_OFFSET, 0);
+
+	// A drain may read the whole ring, and its records are batched in
+	// event_batch, so the ring can't be bigger than that.
+	if (version != EVENT_RING_VERSION || entry_size < EVENT_RING_RECORD_WORDS * sizeof(u32) ||
+	    !is_power_of_2(num_entries) || num_entries > ARRAY_SIZE(bh->event_batch) ||
+	    !is_range_within_csm(addr, EVENT_RING_HEADER_SIZE + (u64)entry_size * num_entries)) {
+		dev_warn(&tt_dev->pdev->dev, "Unsupported event ring: version %u, %u entries of %u bytes\n",
+			 version, num_entries, entry_size);
+		return;
+	}
+
+	// Firmware announces records only by MSI, which it sends only while MSI
+	// is enabled in config space.  With no handler, or with another
+	// interrupt type, nothing would drain the ring after the first time,
+	// so don't claim that records will arrive.
+	if (!tt_dev->interrupt_enabled || !tt_dev->pdev->msi_enabled) {
+		dev_warn(&tt_dev->pdev->dev, "Device events need MSI, which is not in use; events are disabled\n");
+		return;
+	}
+
+	bh->event_ring_addr = addr;
+	bh->event_ring_entries = num_entries;
+	bh->event_ring_entry_size = entry_size;
+	rptr = event_ring_read32(bh, EVENT_RING_RPTR_OFFSET);
+	wptr = event_ring_read32(bh, EVENT_RING_WPTR_OFFSET);
+	overflow = event_ring_read32(bh, EVENT_RING_OVERFLOW_OFFSET);
+
+	if (!event_ring_present(bh)) {
+		bh->event_ring_addr = 0;
+		return;
+	}
+
+	// Resume from the last rptr released to this firmware, by us before a
+	// reload or by nobody (0) since it booted.  Records dropped while no
+	// driver had released any are reported as lost; those dropped while a
+	// previous driver instance was away are not, since we can't tell them
+	// from ones it already reported.
+	if (wptr - rptr > num_entries)
+		rptr = wptr;
+	bh->event_ring_overflow = rptr == 0 ? 0 : overflow;
+	event_ring_set_rptr(bh, rptr);
+	tt_dev->events_fw_attached = true;
+}
+
+// Read firmware record seq into *event.  Firmware doesn't touch an entry
+// until we release it, so the read can't race firmware.  Returns false if the
+// entry doesn't hold seq, which firmware never allows.
+static bool event_ring_read_record(struct blackhole_device *bh, u32 seq, struct tenstorrent_event *event)
+{
+	u32 offset = EVENT_RING_HEADER_SIZE + (seq % bh->event_ring_entries) * bh->event_ring_entry_size;
+	u32 w[EVENT_RING_RECORD_WORDS];
+	unsigned int i;
+
+	for (i = 0; i < EVENT_RING_RECORD_WORDS; i++)
+		w[i] = event_ring_read32(bh, offset + i * sizeof(u32));
+
+	if (w[0] != seq)
+		return false;
+
+	memset(event, 0, sizeof(*event));
+	event->type = w[1] & 0xFFFF;
+	event->source = w[1] >> 16;
+	event->cause = w[2];
+	event->data[0] = w[3];
+	event->data[1] = w[4];
+	event->data[2] = w[5];
+	event->device_time = w[6] | ((u64)w[7] << 32);
+	return true;
+}
+
+// Runs on every MSI, whatever its source, so it must tolerate finding nothing
+// new.  NOC access sleeps, which is why this is deferred from the IRQ handler.
+static void blackhole_events_work(struct work_struct *work)
+{
+	struct blackhole_device *bh = container_of(to_delayed_work(work), struct blackhole_device, events_work);
+	struct tenstorrent_device *tt_dev = &bh->tt;
+	u32 rptr, wptr, overflow, seq, lost = 0;
+	unsigned int count = 0, i;
+
+	if (!READ_ONCE(bh->events_enabled))
+		return;
+
+	// Excludes reset and rediscovery.  Reset and remove hold reset_rwsem for
+	// write while they stop this work, so waiting for it here could
+	// deadlock; try again shortly instead.  Whatever holds it may be about
+	// to restart the work or stop it for good, and either cancels the retry.
+	if (!down_read_trylock(&tt_dev->reset_rwsem)) {
+		queue_delayed_work(system_unbound_wq, &bh->events_work, msecs_to_jiffies(EVENTS_RETRY_MS));
+		return;
+	}
+
+	// fw_ready rather than needs_hw_init: at probe the first drain can run
+	// before needs_hw_init is cleared.  Any reset clears events_fw_attached
+	// until the ring is found again; not all of them clear fw_ready.
+	if (tt_dev->detached || !tt_dev->fw_ready || !tt_dev->events_fw_attached || !bh->event_ring_addr)
+		goto out;
+
+	rptr = bh->event_ring_rptr;
+	wptr = event_ring_read32(bh, EVENT_RING_WPTR_OFFSET);
+	if (!event_ring_present(bh))
+		goto out;
+
+	// Firmware never gets more than a ring ahead of us, so it restarted
+	// without a reset we saw.  Start over from where it is now.
+	if (wptr - rptr > bh->event_ring_entries) {
+		bh->event_ring_overflow = event_ring_read32(bh, EVENT_RING_OVERFLOW_OFFSET);
+		event_ring_set_rptr(bh, wptr);
+		goto out;
+	}
+
+	// Firmware drops records only while the ring is full of ones we haven't
+	// released.  Until we release these it can still fill the rest of the
+	// ring and then start dropping, so records it wrote after we sampled
+	// wptr can precede drops that overflow already counts.  Read on until
+	// wptr holds still across a read of overflow: every drop counted then
+	// came after every record read, so the loss is reported in its place.
+	seq = rptr;
+	for (;;) {
+		u32 next;
+
+		for (; seq != wptr; seq++) {
+			if (event_ring_read_record(bh, seq, &bh->event_batch[count]))
+				count++;
+			else
+				lost++;
+		}
+
+		overflow = event_ring_read32(bh, EVENT_RING_OVERFLOW_OFFSET);
+		next = event_ring_read32(bh, EVENT_RING_WPTR_OFFSET);
+		if (next == wptr)
+			break;
+
+		// wptr only moves forward, and never more than a ring ahead of
+		// rptr.  Otherwise firmware restarted, or the device stopped
+		// responding.  Nothing has been released or published, so sort
+		// it out next time.  The positions are compared as distances
+		// from rptr because the counters wrap.
+		if (next - rptr < wptr - rptr || next - rptr > bh->event_ring_entries)
+			goto out;
+
+		wptr = next;
+	}
+
+	// If the device stopped responding partway, try again next time.
+	if (!event_ring_present(bh))
+		goto out;
+
+	event_ring_set_rptr(bh, wptr);
+
+	for (i = 0; i < count; i++)
+		tenstorrent_push_event(tt_dev, &bh->event_batch[i]);
+
+	// What firmware dropped came after what we just read.  A drop between
+	// that last read of overflow and the release above is counted by the
+	// next drain, which reports it after its own records though it came
+	// before them; firmware doesn't say where in the sequence it dropped.
+	lost += overflow - bh->event_ring_overflow;
+	bh->event_ring_overflow = overflow;
+	if (lost)
+		tenstorrent_push_driver_event(tt_dev, TENSTORRENT_EVENT_TYPE_FW_EVENTS_LOST, lost);
+
+out:
+	up_read(&tt_dev->reset_rwsem);
+}
+
+// Also drain once now, so that an MSI which arrived while the work was
+// disabled is not missed.
+static void blackhole_events_start(struct blackhole_device *bh)
+{
+	WRITE_ONCE(bh->events_enabled, true);
+	mod_delayed_work(system_unbound_wq, &bh->events_work, 0);
+}
+
+static void blackhole_events_stop(struct blackhole_device *bh)
+{
+	WRITE_ONCE(bh->events_enabled, false);
+	cancel_delayed_work_sync(&bh->events_work);
+}
+
 static void blackhole_interrupt(struct tenstorrent_device *tt_dev)
 {
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
+
 	fw_log_interrupt(&tt_dev->fw_log);
+
+	if (READ_ONCE(bh->events_enabled))
+		mod_delayed_work(system_unbound_wq, &bh->events_work, 0);
 }
 
 static bool blackhole_reset(struct tenstorrent_device *tt_dev, u32 reset_flag)
@@ -740,6 +1005,8 @@ static bool blackhole_init(struct tenstorrent_device *tt_dev)
 	// later in blackhole_init_hardware().
 	fw_log_init(&tt_dev->fw_log, &tt_dev->pdev->dev, bh);
 
+	INIT_DELAYED_WORK(&bh->events_work, blackhole_events_work);
+
 	tt_dev->hwmon_attributes = bh_hwmon_attrs;
 	tt_dev->hwmon_labels = bh_hwmon_labels;
 	tt_dev->telemetry_sysfs = bh_sysfs_attributes;
@@ -782,6 +1049,12 @@ static bool blackhole_init_hardware(struct tenstorrent_device *tt_dev)
 
 	pcie_set_readrq(pdev, MAX_MRRS);
 
+	// Firmware may have changed since the ring was found (reset, resume), so
+	// find it again below.
+	blackhole_events_stop(bh);
+	bh->event_ring_addr = 0;
+	tt_dev->events_fw_attached = false;
+
 	if (!tt_dev->fw_ready)
 		return true;
 
@@ -800,6 +1073,12 @@ static bool blackhole_init_hardware(struct tenstorrent_device *tt_dev)
 	// Best-effort: start firmware log forwarding. Also re-runs on resume.
 	fw_log_setup(&tt_dev->fw_log);
 
+	// Discovery reads telemetry, so it needs firmware.  It runs at probe,
+	// POST_RESET and resume.
+	blackhole_events_discover(bh);
+	if (bh->event_ring_addr)
+		blackhole_events_start(bh);
+
 	return true;
 }
 
@@ -807,6 +1086,10 @@ static void blackhole_cleanup_hardware(struct tenstorrent_device *tt_dev)
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
 	struct arc_msg msg = { 0 };
+
+	// IRQs are already disabled, so nothing re-queues the work until
+	// init_hardware restarts it.
+	blackhole_events_stop(bh);
 
 	// Suspend retains the DMA allocation and reuses it at resume. IRQs were
 	// disabled by the caller, so drain any batch that was queued before
@@ -833,6 +1116,11 @@ static void blackhole_cleanup(struct tenstorrent_device *tt_dev)
 	// access) so the buffer is always released even on an unreachable
 	// device. Firmware was asked to stop in blackhole_cleanup_hardware.
 	fw_log_free(&tt_dev->fw_log);
+
+	// IRQs are disabled by now.  Remove skips cleanup_hardware on an
+	// unreachable device, so the work may still be queued: drain it before
+	// the BARs it reads through are unmapped.
+	blackhole_events_stop(bh);
 
 	if (bh->tlb_regs)
 		pci_iounmap(tt_dev->pdev, bh->tlb_regs);

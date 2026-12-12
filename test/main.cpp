@@ -28,15 +28,32 @@ void TestProcfsPids(const EnumeratedDevice &dev);
 void TestExcl(const EnumeratedDevice &dev);
 void TestSmcMsg(const EnumeratedDevice &dev);
 void TestNocIo(const EnumeratedDevice &dev);
+void TestEvents(const EnumeratedDevice &dev);
+void TestEventsReset(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
     bool at_least_one_device = false;
 
-    // When running inside a VM aer seems to be disabled, this argument skips that check
-    // so the rest of the tests will run.
+    // When running inside a VM aer seems to be disabled, --skip-aer skips that
+    // check so the rest of the tests will run.
     bool check_aer = true;
-    if (argc >= 2 && argv[1] == std::string("--skip-aer")) { check_aer = false; }
+
+    // --reset allows tests that reset the device.  They are opt-in, so that a
+    // run never takes the device through a reset unless asked to.
+    bool allow_reset = false;
+
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "--skip-aer") {
+            check_aer = false;
+        } else if (arg == "--reset") {
+            allow_reset = true;
+        } else {
+            std::cerr << "Usage: " << argv[0] << " [--skip-aer] [--reset]\n";
+            return 2;
+        }
+    }
 
     auto devs = EnumerateDevices();
     for (const auto &d : devs)
@@ -61,6 +78,7 @@ int main(int argc, char *argv[])
         TestProcfsPids(d);
         TestExcl(d);
         TestSmcMsg(d);
+        TestEvents(d);
         TestDeviceRelease(d);
 
         at_least_one_device = true;
@@ -76,6 +94,15 @@ int main(int argc, char *argv[])
 
     if (!at_least_one_device)
         THROW_TEST_FAILURE("No devices found.");
+
+    // Last, because a reset can bring a device back under another number,
+    // leaving the paths in devs stale.
+    if (allow_reset) {
+        for (const auto &d : EnumerateDevices())
+            TestEventsReset(d);
+    } else {
+        std::cout << "Skipping event reset test: run with --reset to allow a device reset\n";
+    }
 
     return 0;
 }

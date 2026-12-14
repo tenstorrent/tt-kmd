@@ -93,6 +93,11 @@ struct keraunos_device {
 	// sleeps while it polls firmware.
 	struct mutex staging_mutex;
 
+	// Serializes block IO (PCIe DMA engine) transfers, which sleep while they
+	// poll. hdma_wedged is set when the engine would not stop after a timeout;
+	// block IO then refuses with -EBUSY until the device is reset.
+	struct mutex dma_mutex;
+	bool hdma_wedged;
 };
 
 #define tt_dev_to_keraunos_dev(tt_dev) container_of((tt_dev), struct keraunos_device, tt)

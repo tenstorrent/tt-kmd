@@ -43,7 +43,12 @@ enum tt_telemetry_tags {
     TELEMETRY_ASIC_ID = 61,
     TELEMETRY_AICLK_LIMIT_MAX = 63,
     TELEMETRY_TDP_LIMIT_MAX = 64,
+    TELEMETRY_FW_ACTIVE_CONFIG_0 = 79,
+    TELEMETRY_EVENT_RING_ADDR = 86,
 };
+
+// Feature flags in TELEMETRY_FW_ACTIVE_CONFIG_0: set while the feature is enabled.
+#define TELEMETRY_FEATURE_DEVICE_EVENTS BIT(4)
 
 struct tenstorrent_sysfs_attr {
     u32 tag_id;
@@ -87,9 +92,11 @@ extern const struct hwmon_ops tt_hwmon_ops;
 // more entries than the tag space cannot be well-formed.
 #define TELEMETRY_MAX_ENTRIES (1 << 16)
 
-static inline bool is_range_within_csm(u64 addr, size_t len)
+// len is checked against the size of CSM before anything is subtracted from
+// it, so a len beyond the end of CSM can't wrap around and pass.
+static inline bool is_range_within_csm(u64 addr, u64 len)
 {
-	return (addr >= ARC_CSM_BASE) && (addr <= (ARC_CSM_BASE + ARC_CSM_SIZE) - len);
+	return addr >= ARC_CSM_BASE && len <= ARC_CSM_SIZE && addr - ARC_CSM_BASE <= ARC_CSM_SIZE - len;
 }
 
 #endif // TTDRIVER_TELEMETRY_H_INCLUDED

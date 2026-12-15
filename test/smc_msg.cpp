@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <string>
 #include <thread>
 
 #include <sys/ioctl.h>
@@ -280,6 +282,139 @@ void VerifyFirmwareError(const EnumeratedDevice &dev)
         THROW_TEST_FAILURE("Response after firmware error should be for the new POST");
 }
 
+// Late firmware responses (tt-kmd#346).
+//
+// The driver's debugfs file arc_msg_skip_doorbell makes it skip ringing the
+// ARC doorbell for the next N messages.  Firmware only reads the queue when
+// rung, so such a message is answered only when a later message rings: after
+// the driver has given up on it (1 s).  Its response then arrives after the
+// next message was pushed, which is the window where that next message could
+// take it as its own.
+//
+// Opening a legacy fd makes the driver send a power vote, a kernel message
+// whose response userspace can't see.  A wrong response there shows up one
+// step later: the response the kernel message left behind is what the next
+// user TEST message receives, and TEST echoes its argument + 1.
+
+constexpr auto ARC_MSG_TIMEOUT = std::chrono::milliseconds(1000);
+
+class SkipDoorbell
+{
+public:
+    explicit SkipDoorbell(const EnumeratedDevice &dev)
+    {
+        size_t last_slash = dev.path.find_last_of('/');
+        if (last_slash == std::string::npos)
+            THROW_TEST_FAILURE("Could not parse device path: " + dev.path);
+        path = "/sys/kernel/debug/tenstorrent/" + dev.path.substr(last_slash + 1) + "/arc_msg_skip_doorbell";
+    }
+
+    ~SkipDoorbell()
+    {
+        if (available())
+            write(0);
+    }
+
+    bool available() const { return std::ifstream(path).good(); }
+
+    void arm(int count)
+    {
+        if (!write(count))
+            THROW_TEST_FAILURE("Could not write " + path);
+    }
+
+    int remaining() const
+    {
+        std::ifstream f(path);
+        int value = -1;
+        f >> value;
+        return value;
+    }
+
+private:
+    bool write(int value)
+    {
+        std::ofstream f(path);
+        f << value << '\n';
+        f.flush();
+        return f.good();
+    }
+
+    std::string path;
+};
+
+// Opens a legacy fd, whose open sends a power vote.  Sets held to false if
+// the vote was answered promptly: firmware read the queue without being rung
+// (or something else rang it), so the scenario didn't happen.
+DevFd open_timed(const EnumeratedDevice &dev, bool &held)
+{
+    auto start = std::chrono::steady_clock::now();
+    DevFd fd(dev.path);
+    held = std::chrono::steady_clock::now() - start >= ARC_MSG_TIMEOUT * 9 / 10;
+    return fd;
+}
+
+void expect_echo(DevFd &fd, uint32_t arg, const char *what)
+{
+    uint32_t response[8];
+
+    if (post(fd, SMC_MSG_TYPE_TEST, arg) != 0)
+        THROW_TEST_FAILURE(std::string("POST failed: ") + what);
+    if (poll_wait(fd, response) != 0)
+        THROW_TEST_FAILURE(std::string("Test message failed: ") + what);
+    if (response[0] != 0 || response[1] != arg + 1)
+        THROW_TEST_FAILURE(std::string("Received another message's response: ") + what);
+}
+
+// The #346 sequence: a power vote times out, the next power vote takes its
+// late response, and its own response is left for the next message.
+void VerifyLateKernelResponse(const EnumeratedDevice &dev, SkipDoorbell &hook)
+{
+    DevFd fd(dev.path);
+    bool held;
+
+    hook.arm(1);
+    DevFd first = open_timed(dev, held);
+    if (hook.remaining() != 0)
+        THROW_TEST_FAILURE("Doorbell skip was not consumed");
+    if (!held) {
+        std::cout << "Firmware answered without a doorbell; skipping late kernel response test.\n";
+        return;
+    }
+
+    DevFd second(dev.path);
+    expect_echo(fd, 40, "after a power vote timed out");
+}
+
+// A user message times out while a kernel message waits for it; the kernel
+// message must not take the user message's late response.
+void VerifyLateUserResponse(const EnumeratedDevice &dev, SkipDoorbell &hook)
+{
+    DevFd fd(dev.path);
+    uint32_t response[8];
+    bool held;
+
+    hook.arm(1);
+    if (post(fd, SMC_MSG_TYPE_TEST, 20) != 0)
+        THROW_TEST_FAILURE("POST failed");
+    if (hook.remaining() != 0)
+        THROW_TEST_FAILURE("Doorbell skip was not consumed");
+
+    // The open's power vote waits for the stuck user message, gives up on it
+    // and goes ahead.
+    DevFd voter = open_timed(dev, held);
+    if (!held) {
+        poll_wait(fd, response);
+        std::cout << "Firmware answered without a doorbell; skipping late user response test.\n";
+        return;
+    }
+
+    if (poll_wait(fd, response) != -ETIMEDOUT)
+        THROW_TEST_FAILURE("Message the driver gave up on should fail with ETIMEDOUT");
+
+    expect_echo(fd, 30, "after a user message timed out");
+}
+
 } // namespace
 
 void TestSmcMsg(const EnumeratedDevice &dev)
@@ -306,4 +441,12 @@ void TestSmcMsg(const EnumeratedDevice &dev)
     VerifyAbandon(dev);
     VerifyCloseAbandons(dev);
     VerifyFirmwareError(dev);
+
+    SkipDoorbell hook(dev);
+    if (!hook.available()) {
+        std::cout << "No arc_msg_skip_doorbell in debugfs, skipping late response tests.\n";
+        return;
+    }
+    VerifyLateKernelResponse(dev, hook);
+    VerifyLateUserResponse(dev, hook);
 }

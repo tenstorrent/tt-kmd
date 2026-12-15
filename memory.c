@@ -1491,6 +1491,7 @@ struct tt_dmabuf_import {
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;		// NULL once revoked; guarded by dmabuf->resv
 	u32 id;
+	bool pinned;
 };
 
 // Only an IOMMU that translates the device's DMA can take an import away: the
@@ -1516,9 +1517,9 @@ static void tt_dmabuf_import_unmap(struct tt_dmabuf_import *imp)
 	iommu_flush_iotlb_all(iommu_get_domain_for_dev(attach->dev));
 }
 
-// The exporter is revoking the buffer (it is pinned, so it never moves). A
-// device's DMA cannot be paused to wait for a new mapping, so the mapping is
-// dropped for good, within the call as dma_buf_invalidate_mappings() requires.
+// The exporter is moving or revoking the buffer. A device's DMA cannot be
+// paused to wait for a new mapping, so the mapping is dropped for good, within
+// the call as dma_buf_invalidate_mappings() requires.
 static void tt_dmabuf_import_invalidate(struct dma_buf_attachment *attach)
 {
 	struct tt_dmabuf_import *imp = attach->importer_priv;
@@ -1547,12 +1548,48 @@ static void tt_dmabuf_import_free(struct tt_dmabuf_import *imp)
 	dma_resv_lock(dmabuf->resv, NULL);
 	if (imp->sgt)
 		tt_dmabuf_import_unmap(imp);
-	dma_buf_unpin(attach);
+	if (imp->pinned)
+		dma_buf_unpin(attach);
 	dma_resv_unlock(dmabuf->resv);
 
 	dma_buf_detach(dmabuf, attach);
 	dma_buf_put(dmabuf);
 	kfree(imp);
+}
+
+// The device is given one address, so the mapping must be one bus range that
+// covers the whole buffer.
+static bool tt_sgt_is_one_range(struct sg_table *sgt, size_t size)
+{
+	dma_addr_t next = sg_dma_address(sgt->sgl);
+	struct scatterlist *sg;
+	int i;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		if (sg_dma_address(sg) != next)
+			return false;
+		next += sg_dma_len(sg);
+	}
+	return next - sg_dma_address(sgt->sgl) >= size;
+}
+
+// Waits for the exporter to finish moving or clearing the buffer. Caller holds
+// dmabuf->resv.
+static long tt_dmabuf_wait_kernel_fences(struct dma_buf *dmabuf)
+{
+	unsigned long timeout = msecs_to_jiffies(5000);
+	long ret;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+	ret = dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_KERNEL, true, timeout);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
+	ret = dma_resv_wait_timeout(dmabuf->resv, false, true, timeout);
+#else
+	ret = dma_resv_wait_timeout_rcu(dmabuf->resv, false, true, timeout);
+#endif
+	if (ret == 0)
+		return -ETIMEDOUT;
+	return ret < 0 ? ret : 0;
 }
 
 long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import_dmabuf __user *arg)
@@ -1586,11 +1623,9 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 		goto err_id;
 	}
 
-	// Only another device's TLB window. Other exporters' buffers would need
-	// their fences waited on, and pinning them for userspace without a limit
-	// is not allowed. A device reaching its own BAR through its PCIe core is
-	// not peer-to-peer.
-	if (dmabuf->ops != &tt_tlb_dmabuf_ops || ((struct tt_tlb_dmabuf *)dmabuf->priv)->tt_dev == tt_dev) {
+	// A device reaching its own BAR through its PCIe core is not
+	// peer-to-peer.
+	if (dmabuf->ops == &tt_tlb_dmabuf_ops && ((struct tt_tlb_dmabuf *)dmabuf->priv)->tt_dev == tt_dev) {
 		ret = -EINVAL;
 		goto err_put;
 	}
@@ -1608,25 +1643,32 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 	}
 	imp->attach = attach;
 
-	// Pinned, so the exporter cannot move the buffer while the device DMAs
-	// into it; only a revoke (tt_dmabuf_import_invalidate) takes the mapping
-	// away.
+	// Pinned where the exporter allows it, so the buffer does not move while
+	// the device DMAs into it. An exporter that cannot pin (vfio-pci) still
+	// works: if it moves or revokes the buffer, tt_dmabuf_import_invalidate()
+	// drops the mapping for good.
 	dma_resv_lock(dmabuf->resv, NULL);
 	ret = dma_buf_pin(attach);
-	if (ret) {
-		dma_resv_unlock(dmabuf->resv);
-		goto err_detach;
-	}
+	if (ret && ret != -EOPNOTSUPP)
+		goto err_unlock;
+	imp->pinned = !ret;
 
 	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
-		dma_buf_unpin(attach);
-		dma_resv_unlock(dmabuf->resv);
-		goto err_detach;
+		goto err_unpin;
 	}
 	imp->sgt = sgt;
-	// tt_tlb_dmabuf_map() maps the window as one contiguous range.
+
+	if (!tt_sgt_is_one_range(sgt, dmabuf->size)) {
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
+	ret = tt_dmabuf_wait_kernel_fences(dmabuf);
+	if (ret)
+		goto err_unmap;
+
 	in.dma_address = sg_dma_address(sgt->sgl);
 	in.size = dmabuf->size;
 	dma_resv_unlock(dmabuf->resv);
@@ -1645,7 +1687,13 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 
 	return 0;
 
-err_detach:
+err_unmap:
+	tt_dmabuf_import_unmap(imp);
+err_unpin:
+	if (imp->pinned)
+		dma_buf_unpin(attach);
+err_unlock:
+	dma_resv_unlock(dmabuf->resv);
 	dma_buf_detach(dmabuf, attach);
 err_free:
 	kfree(imp);

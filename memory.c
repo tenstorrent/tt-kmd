@@ -1481,6 +1481,10 @@ bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
 	return any;
 }
 
+// How many imports one fd may hold. Each pins kernel memory that is charged to
+// no process, and takes a range of the device's bus address space.
+#define TT_MAX_DMABUF_IMPORTS 1024
+
 // A dma-buf this fd has imported for its device's DMA.
 struct tt_dmabuf_import {
 	struct list_head list;		// node in chardev_private.dmabuf_imports
@@ -1560,6 +1564,7 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 	struct dma_buf *dmabuf;
 	struct sg_table *sgt;
 	long ret;
+	int id;
 
 	if (copy_from_user(&in, arg, sizeof(in)))
 		return -EFAULT;
@@ -1570,9 +1575,16 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 	if (!tt_dma_is_translated(&tt_dev->pdev->dev))
 		return -EOPNOTSUPP;
 
+	// Fails with -ENOSPC once the fd holds TT_MAX_DMABUF_IMPORTS imports.
+	id = ida_alloc_range(&priv->import_ids, 1, TT_MAX_DMABUF_IMPORTS, GFP_KERNEL);
+	if (id < 0)
+		return id;
+
 	dmabuf = dma_buf_get(in.dmabuf_fd);
-	if (IS_ERR(dmabuf))
-		return PTR_ERR(dmabuf);
+	if (IS_ERR(dmabuf)) {
+		ret = PTR_ERR(dmabuf);
+		goto err_id;
+	}
 
 	// Only another device's TLB window. Other exporters' buffers would need
 	// their fences waited on, and pinning them for userspace without a limit
@@ -1619,12 +1631,13 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 	in.size = dmabuf->size;
 	dma_resv_unlock(dmabuf->resv);
 
+	imp->id = id;
+	in.id = id;
 	mutex_lock(&priv->mutex);
-	imp->id = ++priv->next_import_id;
-	in.id = imp->id;
 	if (copy_to_user(arg, &in, sizeof(in))) {
 		mutex_unlock(&priv->mutex);
 		tt_dmabuf_import_free(imp);
+		ida_free(&priv->import_ids, id);
 		return -EFAULT;
 	}
 	list_add(&imp->list, &priv->dmabuf_imports);
@@ -1638,6 +1651,8 @@ err_free:
 	kfree(imp);
 err_put:
 	dma_buf_put(dmabuf);
+err_id:
+	ida_free(&priv->import_ids, id);
 	return ret;
 }
 
@@ -1658,6 +1673,7 @@ long ioctl_unimport_dmabuf(struct chardev_private *priv, struct tenstorrent_unim
 		if (imp->id == in.id) {
 			list_del(&imp->list);
 			tt_dmabuf_import_free(imp);
+			ida_free(&priv->import_ids, in.id);
 			ret = 0;
 			break;
 		}
@@ -1674,6 +1690,7 @@ static void release_dmabuf_imports(struct chardev_private *priv)
 
 	list_for_each_entry_safe(imp, tmp, &priv->dmabuf_imports, list) {
 		list_del(&imp->list);
+		ida_free(&priv->import_ids, imp->id);
 		tt_dmabuf_import_free(imp);
 	}
 }

@@ -9,6 +9,7 @@
 #include <linux/hashtable.h>
 #include <linux/sched.h>
 #include <linux/refcount.h>
+#include <linux/idr.h>
 
 #include "ioctl.h"
 #include "msgqueue.h"
@@ -77,7 +78,7 @@ struct chardev_private {
 	struct list_head pinnings;	// struct pinned_page_range.list
 	struct list_head peer_mappings; // struct peer_resource_mapping.list
 	struct list_head dmabuf_imports; // struct tt_dmabuf_import.list
-	u32 next_import_id;		// guarded by mutex
+	struct ida import_ids;		// ids of dmabuf_imports
 
 	struct list_head vma_list;	// struct tenstorrent_mmap_vma.list
 	struct mutex vma_lock;		// Protects vma_list

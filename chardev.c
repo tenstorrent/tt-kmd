@@ -1497,6 +1497,7 @@ static int tt_cdev_open(struct inode *inode, struct file *file)
 	INIT_LIST_HEAD(&private_data->pinnings);
 	INIT_LIST_HEAD(&private_data->peer_mappings);
 	INIT_LIST_HEAD(&private_data->dmabuf_imports);
+	ida_init(&private_data->import_ids);
 	INIT_LIST_HEAD(&private_data->vma_list);
 	INIT_LIST_HEAD(&private_data->arc_msg.queue_node);
 	mutex_init(&private_data->vma_lock);

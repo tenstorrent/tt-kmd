@@ -508,7 +508,8 @@ struct tenstorrent_export_tlb_dmabuf {
  * this device's later DMA to it faults in the IOMMU.
  *
  * An import can only be taken away if an IOMMU translates this device's DMA,
- * so without one, and on Linux < 5.8, this returns -EOPNOTSUPP.
+ * so without one, and on Linux < 5.8, this returns -EOPNOTSUPP. One fd holds
+ * at most 1024 imports; past that this returns -ENOSPC.
  *
  * @argsz: Must be sizeof(struct tenstorrent_import_dmabuf).
  * @flags: Reserved for future use, must be 0.

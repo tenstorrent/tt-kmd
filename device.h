@@ -118,6 +118,7 @@ struct tenstorrent_device {
 	struct list_head arc_msg_queue;	// SW queue of chardev_private, via chardev_msg.queue_node
 	struct chardev_private *arc_msg_inflight; // owner of the message in the FW queue, or NULL
 	bool arc_msg_inflight_abandoned; // discard the in-flight response when it arrives
+	atomic_t arc_msg_skip_doorbell; // test hook (debugfs): doorbells to drop, see arc_msg_ring()
 };
 
 struct tlb_descriptor;

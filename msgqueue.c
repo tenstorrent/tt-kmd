@@ -108,6 +108,21 @@ int arc_msg_try_pop(struct tenstorrent_device *tt_dev, struct arc_msg *msg, u32 
 	return 0;
 }
 
+// Ring the ARC doorbell so firmware looks at the queue.
+//
+// Test hook: while the debugfs file arc_msg_skip_doorbell is positive, each
+// ring is dropped and the count decremented.  Firmware only reads the queue
+// when rung, so the request sits unseen until the next ring and is answered
+// after the KMD has stopped waiting for it, as if firmware had overrun the
+// timeout.  Tests use this to reproduce late responses on demand.
+static void arc_msg_ring(struct tenstorrent_device *tt_dev)
+{
+	if (atomic_dec_if_positive(&tt_dev->arc_msg_skip_doorbell) >= 0)
+		return;
+
+	tt_dev->dev_class->arc_msg_trigger(tt_dev);
+}
+
 // Complete the in-flight message and mark the FW queue free.  The owning fd
 // (unless it abandoned) receives the response, or, when the exchange failed,
 // the errno its POLL will return.  Caller holds arc_msg_mutex.
@@ -192,7 +207,7 @@ int arc_msg_send_sync(struct tenstorrent_device *tt_dev, struct arc_msg *msg)
 	if (ret != 0)
 		goto out;
 
-	cls->arc_msg_trigger(tt_dev);
+	arc_msg_ring(tt_dev);
 
 	timeout = jiffies + msecs_to_jiffies(ARC_MSG_TIMEOUT_MS);
 	for (;;) {
@@ -269,7 +284,7 @@ int arc_msg_pump(struct tenstorrent_device *tt_dev)
 
 		next->arc_msg.state = CHARDEV_MSG_SUBMITTED;
 		tt_dev->arc_msg_inflight = next;
-		cls->arc_msg_trigger(tt_dev);
+		arc_msg_ring(tt_dev);
 	}
 
 	return 0;

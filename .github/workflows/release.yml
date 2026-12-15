@@ -388,9 +388,8 @@ jobs:
 
   # Scan the packages for secrets (Cycode), then publish them to Cloudsmith.
   # Runs only after the release job has published the GitHub release. Uses the
-  # packages of the build jobs, not a rebuild. The same environment as the
-  # release job: a release reviewer approves it, and the OIDC token of this
-  # job has the claim environment=release.
+  # packages of the build jobs, not a rebuild. The approval of the release job
+  # (environment release) already gates this run.
   cloudsmith:
     name: Publish to Cloudsmith
     needs:
@@ -401,7 +400,6 @@ jobs:
       - release
     if: needs.state.outputs.action == 'release'
     runs-on: ubuntu-latest
-    environment: release
     permissions:
       contents: read
       id-token: write # Cloudsmith and Cycode sign-in with OIDC
@@ -442,5 +440,5 @@ jobs:
             el/10
             fedora/41
             fedora/42
-          service-account: gha-tt-kmd # to confirm
+          service-account: tt-github-action
           cycode-client-id: ${{ vars.CYCODE_CLIENT_ID }}

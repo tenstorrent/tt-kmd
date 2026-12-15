@@ -30,6 +30,7 @@ void TestSmcMsg(const EnumeratedDevice &dev);
 void TestNocIo(const EnumeratedDevice &dev);
 void TestEvents(const EnumeratedDevice &dev);
 void TestEventsReset(const EnumeratedDevice &dev);
+void TestNocCleanup(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
@@ -80,6 +81,7 @@ int main(int argc, char *argv[])
         TestSmcMsg(d);
         TestEvents(d);
         TestDeviceRelease(d);
+        TestNocCleanup(d);
 
         at_least_one_device = true;
     }

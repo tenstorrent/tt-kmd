@@ -366,17 +366,42 @@ struct tenstorrent_configure_tlb {
  * cleanup mechanism for device-side software in case the host-side userspace
  * application terminates abnormally (e.g. segfault, OOM killer).
  *
- * A previously registered action can be cleared by setting @enabled to 0.
+ * An fd holds up to TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES actions, selected by
+ * @index. A previously registered action can be cleared by setting @enabled
+ * to 0.
  *
- * @argsz: Must be sizeof(struct tenstorrent_set_noc_cleanup).
- * @flags: Reserved for future use, must be 0.
+ * On close, the driver performs every enabled write, then reads back each
+ * action's @addr, or with TENSTORRENT_NOC_CLEANUP_WAIT polls its @wait_addr,
+ * before it releases the fd's pinned pages and DMA buffers. A WAIT action is
+ * acknowledged once the 32-bit value at @wait_addr differs from @wait_value
+ * (0xFFFFFFFF never counts, as the device may be unreachable). All actions
+ * share one deadline, set by the noc_cleanup_timeout_ms module parameter.
+ * If any WAIT action is not acknowledged by then, the driver logs it and
+ * releases the memory anyway.
+ *
+ * Nothing is written or waited for if the device was reset since the fd was
+ * opened.
+ *
+ * @argsz: sizeof(struct tenstorrent_set_noc_cleanup), or 32 for the original
+ *         structure, which ends at @data and always selects action 0.
+ * @flags: 0 or TENSTORRENT_NOC_CLEANUP_WAIT.
  * @enabled: Set to 1 to register the action, or 0 to clear it.
  * @x: X coordinate of the NOC tile to write to.
  * @y: Y coordinate of the NOC tile to write to.
  * @noc: NOC ID to write to; must be 0 or 1.
+ * @index: Action to set, below TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES. Ignored
+ *         when @argsz is 32.
  * @addr: NOC address to write to; must be 4-byte aligned.
  * @data: Data to write to the NOC tile; upper 32 bits are ignored.
+ * @wait_addr: With TENSTORRENT_NOC_CLEANUP_WAIT, the address on the same tile
+ *             and NOC to poll; must be 4-byte aligned. Otherwise must be 0.
+ * @wait_value: With TENSTORRENT_NOC_CLEANUP_WAIT, the value @wait_addr holds
+ *              until the action is acknowledged. Otherwise must be 0.
+ * @reserved1: Must be 0.
  */
+#define TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES 16
+#define TENSTORRENT_NOC_CLEANUP_WAIT (1U << 0)
+
 struct tenstorrent_set_noc_cleanup {
 	__u32 argsz;
 	__u32 flags;
@@ -384,9 +409,12 @@ struct tenstorrent_set_noc_cleanup {
 	__u8 x;
 	__u8 y;
 	__u8 noc;
-	__u32 reserved0;
+	__u32 index;
 	__u64 addr;
 	__u64 data;
+	__u64 wait_addr;
+	__u32 wait_value;
+	__u32 reserved1;
 };
 
 /**

@@ -72,6 +72,13 @@ MODULE_PARM_DESC(idle_power_down_grace_ms,
 		 "synchronously at close.  Only honored by device classes "
 		 "that opt in via defer_idle_powerdown.");
 
+uint noc_cleanup_timeout_ms = 2000;
+module_param(noc_cleanup_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(noc_cleanup_timeout_ms,
+		 "How long close() waits, in ms, for the device to acknowledge "
+		 "an fd's NOC cleanup writes before releasing its DMA memory "
+		 "anyway.");
+
 const struct pci_device_id tenstorrent_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_TENSTORRENT, PCI_DEVICE_ID_GRAYSKULL),
 	  .driver_data=(kernel_ulong_t)NULL}, // Deprecated

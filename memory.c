@@ -1539,6 +1539,16 @@ static const struct dma_buf_attach_ops tt_dmabuf_import_ops = {
 #endif
 };
 
+// For an exporter that cannot move the buffer (no .pin op), the dma-buf core
+// keeps the mapping cached and only unmaps it here, so flush again.
+static void tt_dmabuf_import_detach(struct dma_buf_attachment *attach)
+{
+	struct device *dev = attach->dev;
+
+	dma_buf_detach(attach->dmabuf, attach);
+	iommu_flush_iotlb_all(iommu_get_domain_for_dev(dev));
+}
+
 // Undoes ioctl_import_dmabuf() for an import that is not on any list.
 static void tt_dmabuf_import_free(struct tt_dmabuf_import *imp)
 {
@@ -1552,7 +1562,7 @@ static void tt_dmabuf_import_free(struct tt_dmabuf_import *imp)
 		dma_buf_unpin(attach);
 	dma_resv_unlock(dmabuf->resv);
 
-	dma_buf_detach(dmabuf, attach);
+	tt_dmabuf_import_detach(attach);
 	dma_buf_put(dmabuf);
 	kfree(imp);
 }
@@ -1694,7 +1704,7 @@ err_unpin:
 		dma_buf_unpin(attach);
 err_unlock:
 	dma_resv_unlock(dmabuf->resv);
-	dma_buf_detach(dmabuf, attach);
+	tt_dmabuf_import_detach(attach);
 err_free:
 	kfree(imp);
 err_put:

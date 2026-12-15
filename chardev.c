@@ -299,6 +299,23 @@ static void tenstorrent_reset_reclaim_tlbs(struct tenstorrent_device *tt_dev)
 	mutex_unlock(&tt_dev->chardev_mutex);
 }
 
+// A reset leaves firmware in its own default power state, with everything on,
+// whatever the fds had voted.  Send the vote again, as probe does.  The vote
+// counts the fd that issued the reset, which survives it, and any fds opened
+// since; other fds from before the reset no longer count.  If none of those
+// has voted, this powers the chip down.
+static void tenstorrent_reapply_power_state(struct tenstorrent_device *tt_dev)
+{
+	int r;
+
+	if (!power_policy || !tt_dev->fw_ready)
+		return;
+
+	r = tenstorrent_update_power_state(tt_dev);
+	if (r < 0)
+		dev_warn(&tt_dev->pdev->dev, "Failed to set power state after reset: %d\n", r);
+}
+
 // Finish a reset once it has reached the chip. Returns 0 on success, -EAGAIN
 // if POST_RESET_POLL should be retried, or -EIO on failure.
 static int tenstorrent_post_reset(struct tenstorrent_device *tt_dev, bool poll)
@@ -347,6 +364,7 @@ static int tenstorrent_post_reset(struct tenstorrent_device *tt_dev, bool poll)
 	tt_telemetry_init(tt_dev);
 
 	tt_dev->needs_hw_init = false;
+	tenstorrent_reapply_power_state(tt_dev);
 	return 0;
 }
 
@@ -442,6 +460,10 @@ static long ioctl_reset_device(struct chardev_private *priv,
 		} else {
 			ok = false;
 		}
+
+		// RESTORE_STATE is how the legacy resets finish.
+		if (ok)
+			tenstorrent_reapply_power_state(tt_dev);
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_RESET_PCIE_LINK) {
 		tenstorrent_vma_zap(tt_dev);
 		ok = pcie_hot_reset_and_restore_state(pdev);
@@ -845,10 +867,11 @@ static bool power_state_is_idle(const struct tenstorrent_power_state *power_stat
 // an open within the grace period never reaches firmware.
 //
 // This is the only place power_down_work is armed.  Every caller holds
-// reset_rwsem shared, and arming happens only while !detached.  Both the reset
-// ioctl and tenstorrent_pci_remove cancel the work with reset_rwsem held for
-// write, so neither can have an arm slip in behind its cancel, and after
-// remove's cancel the work is never armed again.
+// reset_rwsem (shared, or exclusive from the reset ioctl once the reset has
+// finished), and arming happens only while !detached.  Both the reset ioctl
+// and tenstorrent_pci_remove cancel the work with reset_rwsem held for write,
+// before they touch the device, so neither can have an arm slip in behind its
+// cancel, and after remove's cancel the work is never armed again.
 static int tenstorrent_update_power_state_locked(struct tenstorrent_device *tt_dev)
 {
 	struct tenstorrent_power_state power_state;

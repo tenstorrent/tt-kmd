@@ -15,7 +15,12 @@ struct tenstorrent_query_mappings;
 struct tenstorrent_allocate_dma_buf;
 struct tenstorrent_free_dma_buf;
 struct tenstorrent_pin_pages;
+struct tenstorrent_unpin_pages;
 struct tenstorrent_map_peer_bar;
+struct tenstorrent_map_pci_bar;
+struct tenstorrent_allocate_tlb;
+struct tenstorrent_free_tlb;
+struct tenstorrent_configure_tlb;
 struct tenstorrent_export_tlb_dmabuf;
 struct vm_area_struct;
 
@@ -59,6 +64,8 @@ long ioctl_export_tlb_dmabuf(struct chardev_private *priv,
 
 int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma);
 void tenstorrent_memory_cleanup(struct chardev_private *priv);
+int tenstorrent_pci_bar_notifier_register(void);
+void tenstorrent_pci_bar_notifier_unregister(void);
 void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev);
 void tenstorrent_forget_iatus(struct tenstorrent_device *tt_dev);
 void tenstorrent_remove_memory_cleanup(struct tenstorrent_device *tt_dev);

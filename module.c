@@ -14,6 +14,7 @@
 #include "chardev.h"
 #include "enumerate.h"
 #include "fwlog.h"
+#include "memory.h"
 
 #include "module.h"
 
@@ -67,14 +68,16 @@ MODULE_PARM_DESC(fw_log_level,
 char p2p_pci_allow[P2P_PCI_ALLOW_LEN] = "";
 module_param_string(p2p_pci_allow, p2p_pci_allow, sizeof(p2p_pci_allow), 0644);
 MODULE_PARM_DESC(p2p_pci_allow,
-		 "Non-Tenstorrent PCI BAR windows unprivileged users may map for peer-to-peer access "
-		 "(TENSTORRENT_IOCTL_MAP_PCI_BAR): comma-separated DDDD:BB:DD.F[@BAR[+OFF/LEN]], "
-		 "e.g. 0000:c9:00.0@2+0x20000/0x10000. Empty: CAP_SYS_ADMIN only.");
+		 "Non-Tenstorrent PCI BAR windows unprivileged users may map for peer-to-peer "
+		 "access (TENSTORRENT_IOCTL_MAP_PCI_BAR): comma-separated "
+		 "DDDD:BB:DD.F[@BAR[+OFF/LEN]], e.g. 0000:c9:00.0@2+0x20000/0x10000. "
+		 "Empty: CAP_SYS_ADMIN only.");
 
 ulong p2p_pci_max_bytes = PAGE_SIZE;
 module_param(p2p_pci_max_bytes, ulong, 0644);
 MODULE_PARM_DESC(p2p_pci_max_bytes,
-		 "Largest window an unprivileged TENSTORRENT_IOCTL_MAP_PCI_BAR may map (default: one page).");
+		 "Largest window an unprivileged TENSTORRENT_IOCTL_MAP_PCI_BAR may map "
+		 "(default: one page).");
 
 uint idle_power_down_grace_ms = 5000;
 module_param(idle_power_down_grace_ms, uint, 0644);
@@ -114,6 +117,10 @@ static int __init ttdriver_init(void)
 	if (err != 0)
 		goto fail_char_driver;
 
+	err = tenstorrent_pci_bar_notifier_register();
+	if (err != 0)
+		goto fail_notifier;
+
 	err = tenstorrent_pci_register_driver();
 	if (err != 0)
 		goto fail_pci_register;
@@ -121,6 +128,8 @@ static int __init ttdriver_init(void)
 	return 0;
 
 fail_pci_register:
+	tenstorrent_pci_bar_notifier_unregister();
+fail_notifier:
 	cleanup_char_driver();
 fail_char_driver:
 	proc_remove(tt_procfs_root);
@@ -135,6 +144,7 @@ static void __exit ttdriver_cleanup(void)
 	pr_info("Unloading Tenstorrent AI driver module\n");
 
 	tenstorrent_pci_unregister_driver();
+	tenstorrent_pci_bar_notifier_unregister();
 	cleanup_char_driver();
 	debugfs_remove(tt_debugfs_root);
 	proc_remove(tt_procfs_root);

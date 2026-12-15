@@ -299,30 +299,45 @@ struct tenstorrent_map_peer_bar {
 };
 
 /*
- * TENSTORRENT_IOCTL_MAP_PCI_BAR - map a window of another (non-Tenstorrent) PCI device's memory BAR for
- * peer-to-peer access by this device, e.g. an RDMA NIC's doorbell page so device cores can ring it.
+ * TENSTORRENT_IOCTL_MAP_PCI_BAR - map a window of another (non-Tenstorrent) PCI device's memory BAR
+ * for peer-to-peer writes by this device, e.g. an RDMA NIC's doorbell page so device cores can ring
+ * it.
  *
  * The window [bar_offset, bar_offset + length) of BAR @bar_index of the PCI function
- * @pci_domain:@pci_bus:@pci_devfn is mapped into this device's DMA address space (dma_map_resource) and
- * out.dma_address is the address this device uses to reach it (on Blackhole: a NOC-to-PCIe address with the top
- * six bits clear, which bypasses the outbound iATU). The mapping lasts until the fd is closed; it holds a reference
- * on the peer pci_dev.
+ * @pci_domain:@pci_bus:@pci_devfn is mapped into this device's DMA address space
+ * (dma_map_resource), write-only, and out.dma_address is the address this device uses to reach it
+ * (on Blackhole: a NOC-to-PCIe address with the top six bits clear, which bypasses the outbound
+ * iATU). It holds a reference on the peer pci_dev and lasts until the fd is closed, or until the
+ * peer's driver is unbound or the peer is removed, whichever comes first: this driver then unmaps
+ * it, and later device writes to it fault in the IOMMU.
  *
- * Authorization: CAP_SYS_ADMIN, or the window is allowed by the root-writable module parameter p2p_pci_allow
- * (/sys/module/tenstorrent/parameters/p2p_pci_allow; comma-separated entries "DDDD:BB:DD.F" = any memory BAR,
- * "DDDD:BB:DD.F@N" = BAR N, "DDDD:BB:DD.F@N+OFF/LEN" = BAR N inside [OFF, OFF + LEN)) and is at most
- * p2p_pci_max_bytes (default one page). Use the window form for unprivileged access: e.g. an RDMA NIC BAR also holds
- * its control registers and other users' doorbells. Refused: Tenstorrent peers (use TENSTORRENT_IOCTL_MAP_PEER_BAR),
- * bridges, peers without a bound driver, non-memory and unassigned BARs.
+ * Authorization: CAP_SYS_ADMIN, or the window is allowed by the root-writable module parameter
+ * p2p_pci_allow (/sys/module/tenstorrent/parameters/p2p_pci_allow; comma-separated entries
+ * "DDDD:BB:DD.F" = any memory BAR, "DDDD:BB:DD.F@N" = BAR N, "DDDD:BB:DD.F@N+OFF/LEN" = BAR N
+ * inside [OFF, OFF + LEN)) and is at most p2p_pci_max_bytes (default one page). Use the window form
+ * for unprivileged access: e.g. an RDMA NIC BAR also holds its control registers and other users'
+ * doorbells.
  *
- * The mapping is made in this device's DMA domain, which every opener of the device shares: while it exists, any
- * code running on the device can write the window. Stop device-side users and close the fd before resetting,
- * unbinding or removing the peer: the mapping keeps the pci_dev alive, not the BAR assignment or the driver binding.
+ * The mapping is made in this device's DMA domain, which every opener of the device shares: while
+ * it exists, any code running on the device can write the window. Stop device-side users and close
+ * the fd before resetting the peer: a reset that keeps the driver bound does not revoke the
+ * mapping. Where this device's DMA is not translated (no IOMMU, iommu=pt, identity domain) the
+ * mapping is the identity: it grants no reach the device did not already have, and revoking it
+ * blocks nothing.
  *
- * Whether peer-to-peer traffic actually reaches the peer depends on the platform (root complex / ACS routing): the
- * two devices must not share a PCIe switch without ACS redirect (separate IOMMU groups are a good sign).
+ * Whether peer-to-peer traffic reaches the peer depends on the platform. The ioctl fails with
+ * EOPNOTSUPP when the kernel's P2PDMA code (CONFIG_PCI_P2PDMA) judges the peer unreachable: no
+ * common switch, and a host bridge not known to route P2P (AMD Zen and later qualify). Without
+ * CONFIG_PCI_P2PDMA this is not checked.
  *
- * @bar_offset and @length must be page aligned, @length non-zero, @flags 0.
+ * @bar_offset and @length must be page aligned, @length non-zero, @flags and @reserved 0. Bit 0 of
+ * @flags is reserved for a future request of read access.
+ *
+ * Errors: EINVAL for bad arguments, a Tenstorrent peer (use TENSTORRENT_IOCTL_MAP_PEER_BAR), a
+ * bridge, a peer with no driver bound, a non-memory or unassigned BAR, or a window outside the BAR;
+ * ENODEV if there is no such function; EPERM if not authorized; EOPNOTSUPP as above; EEXIST if the
+ * window overlaps one already mapped through this fd; ENOSPC if this fd already holds 16 such
+ * mappings.
  */
 struct tenstorrent_map_pci_bar_in {
 	__u32 pci_domain;

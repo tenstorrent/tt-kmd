@@ -19,6 +19,8 @@
 #include <linux/dma-buf.h>
 #include <linux/module.h>
 #include <linux/dma-resv.h>
+#include <linux/notifier.h>
+#include <linux/pci-p2pdma.h>
 
 #include "chardev_private.h"
 #include "device.h"
@@ -446,8 +448,6 @@ struct peer_resource_mapping {
 
 	dma_addr_t mapped_address;
 	size_t size;
-
-	struct pci_dev *peer_pdev;	// reference held for MAP_PCI_BAR mappings, NULL for MAP_PEER_BAR
 };
 
 // This replaces tenstorrent_query_mappings from ioctl.h with a version
@@ -1027,7 +1027,6 @@ long ioctl_map_peer_bar(struct chardev_private *priv,
 
 	peer_mapping->mapped_address = mapping;
 	peer_mapping->size = in.peer_bar_length;
-	peer_mapping->peer_pdev = NULL;
 
 	out.dma_address = mapping;
 
@@ -1059,12 +1058,14 @@ err_fput:
 	return ret;
 }
 
-// Whether the window [off, off + len) of BAR @bar of pdev is allowed by the p2p_pci_allow module parameter.
-// Entries are separated by commas, spaces or newlines, each one of
+// Whether the window [off, off + len) of BAR @bar of pdev is allowed by the p2p_pci_allow module
+// parameter. Entries are separated by commas, spaces or newlines, each one of
 //   DDDD:BB:DD.F                any memory BAR of that function, any window
 //   DDDD:BB:DD.F@N              BAR N only, any window
-//   DDDD:BB:DD.F@N+OFF/LEN      BAR N, only inside [OFF, OFF + LEN) (numbers in C notation, e.g. 0x20000/0x10000)
-static bool p2p_entry_allows(const char *e, size_t elen, const char *name, size_t name_len, u32 bar, u64 off, u64 len)
+//   DDDD:BB:DD.F@N+OFF/LEN      BAR N, only inside [OFF, OFF + LEN)
+// Numbers are in C notation, e.g. 0x20000/0x10000.
+static bool p2p_entry_allows(const char *e, size_t elen, const char *name, size_t name_len,
+			     u32 bar, u64 off, u64 len)
 {
 	char spec[48] = {0};
 	unsigned int want_bar;
@@ -1122,16 +1123,116 @@ static bool p2p_pci_allowed(struct pci_dev *pdev, u32 bar, u64 off, u64 len)
 	return allowed;
 }
 
+#define MAX_PCI_BAR_MAPPINGS_PER_FD 16
+
+// A TENSTORRENT_IOCTL_MAP_PCI_BAR mapping. These live on one module-wide list rather than on the
+// fd, so that the PCI bus notifier can find every mapping of a peer that is going away.
+// pci_bar_mappings_lock guards the list and every field of every entry.
+struct pci_bar_mapping {
+	struct list_head list;		// node in pci_bar_mappings
+	struct chardev_private *priv;	// owning fd
+	struct pci_dev *peer;		// reference held
+	u64 id;				// unique; finds the entry again after the lock is dropped
+	phys_addr_t phys_addr;
+	dma_addr_t dma_address;
+	size_t size;
+};
+
+static DEFINE_MUTEX(pci_bar_mappings_lock);
+static LIST_HEAD(pci_bar_mappings);
+static u64 pci_bar_mapping_next_id;
+
+static void pci_bar_mapping_free(struct pci_bar_mapping *m)
+{
+	lockdep_assert_held(&pci_bar_mappings_lock);
+
+	dma_unmap_resource(&m->priv->device->pdev->dev, m->dma_address, m->size,
+			   DMA_FROM_DEVICE, 0);
+	list_del(&m->list);
+	pci_dev_put(m->peer);
+	kfree(m);
+}
+
+static void pci_bar_mappings_cleanup(struct chardev_private *priv)
+{
+	struct pci_bar_mapping *m, *tmp;
+
+	mutex_lock(&pci_bar_mappings_lock);
+	list_for_each_entry_safe(m, tmp, &pci_bar_mappings, list) {
+		if (m->priv == priv)
+			pci_bar_mapping_free(m);
+	}
+	mutex_unlock(&pci_bar_mappings_lock);
+}
+
+// Unmap every mapping of a peer that is losing its driver or leaving the bus, so that later device
+// writes to the window fault in the IOMMU instead of reaching a BAR that may be reassigned or a
+// device that is being reset. UNBIND_DRIVER revokes before the peer's driver tears down;
+// UNBOUND_DRIVER catches a mapping that an ioctl added after UNBIND_DRIVER ran but before the
+// driver pointer was cleared.
+static int pci_bar_bus_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct device *dev = data;
+	struct pci_bar_mapping *m, *tmp;
+
+	if (action != BUS_NOTIFY_UNBIND_DRIVER && action != BUS_NOTIFY_UNBOUND_DRIVER &&
+	    action != BUS_NOTIFY_DEL_DEVICE)
+		return NOTIFY_DONE;
+
+	mutex_lock(&pci_bar_mappings_lock);
+	list_for_each_entry_safe(m, tmp, &pci_bar_mappings, list) {
+		if (&m->peer->dev != dev)
+			continue;
+
+		dev_info(&m->priv->device->pdev->dev,
+			 "%s is going away: revoking its P2P mapping at dma 0x%llx\n",
+			 pci_name(m->peer), (u64)m->dma_address);
+		pci_bar_mapping_free(m);
+	}
+	mutex_unlock(&pci_bar_mappings_lock);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block pci_bar_bus_nb = {
+	.notifier_call = pci_bar_bus_notify,
+};
+
+int tenstorrent_pci_bar_notifier_register(void)
+{
+	return bus_register_notifier(&pci_bus_type, &pci_bar_bus_nb);
+}
+
+void tenstorrent_pci_bar_notifier_unregister(void)
+{
+	bus_unregister_notifier(&pci_bus_type, &pci_bar_bus_nb);
+}
+
+// Whether this device can reach the peer peer-to-peer, as the kernel's P2PDMA code judges it: below
+// a common switch, or through a host bridge known to route P2P (AMD Zen and later, whitelisted
+// Intel). This does not need the peer to have registered P2PDMA memory. Without CONFIG_PCI_P2PDMA
+// there is no way to tell, so allow.
+static bool p2p_reachable(struct pci_dev *peer, struct pci_dev *pdev)
+{
+	if (!IS_ENABLED(CONFIG_PCI_P2PDMA))
+		return true;
+
+	return pci_p2pdma_distance(peer, &pdev->dev, false) >= 0;
+}
+
 long ioctl_map_pci_bar(struct chardev_private *priv,
 		       struct tenstorrent_map_pci_bar __user *arg)
 {
+	struct pci_dev *pdev = priv->device->pdev;
 	struct tenstorrent_map_pci_bar_in in;
 	struct tenstorrent_map_pci_bar_out out;
-	struct peer_resource_mapping *peer_mapping;
+	struct pci_bar_mapping *m, *new_mapping;
+	unsigned int count = 0;
 	struct pci_dev *peer;
 	resource_size_t bar_len;
 	phys_addr_t phys_addr;
 	dma_addr_t mapping;
+	u64 id;
 	int ret;
 
 	memset(&in, 0, sizeof(in));
@@ -1142,7 +1243,7 @@ long ioctl_map_pci_bar(struct chardev_private *priv,
 
 	if (in.flags != 0 || in.reserved != 0)
 		return -EINVAL;
-	if (in.bar_index >= PCI_STD_NUM_BARS)
+	if (in.bar_index > PCI_STD_RESOURCE_END)
 		return -EINVAL;
 	if (in.length == 0 || !PAGE_ALIGNED(in.length) || !PAGE_ALIGNED(in.bar_offset))
 		return -EINVAL;
@@ -1153,24 +1254,29 @@ long ioctl_map_pci_bar(struct chardev_private *priv,
 	if (!peer)
 		return -ENODEV;
 
-	// Endpoints only (no bridges), never a Tenstorrent device (MAP_PEER_BAR covers those), and only while the peer has
-	// a driver bound: an unbound device may be in D3 or reset, and posted writes to it end in AER on its root port.
-	if (peer->vendor == PCI_VENDOR_ID_TENSTORRENT || peer == priv->device->pdev ||
-	    peer->hdr_type != PCI_HEADER_TYPE_NORMAL || !peer->driver) {
+	// Endpoints only (no bridges), never a Tenstorrent device (MAP_PEER_BAR covers those, and
+	// this device itself), and only while the peer has a driver bound: an unbound device may be
+	// in D3 or reset, and posted writes to it end in AER on its root port. The driver check is
+	// best-effort (no device_lock); it is repeated under pci_bar_mappings_lock below, and the
+	// bus notifier revokes the mapping when the driver goes.
+	if (peer->vendor == PCI_VENDOR_ID_TENSTORRENT || peer->hdr_type != PCI_HEADER_TYPE_NORMAL ||
+	    !READ_ONCE(peer->dev.driver)) {
 		ret = -EINVAL;
 		goto err_put;
 	}
 
 	if (!capable(CAP_SYS_ADMIN)) {
-		// Unprivileged: only allowlisted device / BAR pairs, and at most p2p_pci_max_bytes per mapping (one page by
-		// default: e.g. an RDMA NIC's doorbell page).
-		if (!p2p_pci_allowed(peer, in.bar_index, in.bar_offset, in.length) || in.length > p2p_pci_max_bytes) {
+		// Unprivileged: only allowlisted device / BAR pairs, and at most p2p_pci_max_bytes
+		// per mapping (one page by default: e.g. an RDMA NIC's doorbell page).
+		if (!p2p_pci_allowed(peer, in.bar_index, in.bar_offset, in.length) ||
+		    in.length > p2p_pci_max_bytes) {
 			ret = -EPERM;
 			goto err_put;
 		}
 	}
 
-	// a BAR that failed assignment keeps IORESOURCE_MEM with a bogus start: mapping it would expose host RAM
+	// a BAR that failed assignment keeps IORESOURCE_MEM with a bogus start: mapping it would
+	// expose host RAM
 	if (!(pci_resource_flags(peer, in.bar_index) & IORESOURCE_MEM) ||
 	    (pci_resource_flags(peer, in.bar_index) & (IORESOURCE_UNSET | IORESOURCE_DISABLED))) {
 		ret = -EINVAL;
@@ -1183,41 +1289,82 @@ long ioctl_map_pci_bar(struct chardev_private *priv,
 	}
 	phys_addr = pci_resource_start(peer, in.bar_index) + in.bar_offset;
 
-	peer_mapping = kzalloc(sizeof(*peer_mapping), GFP_KERNEL_ACCOUNT);
-	if (!peer_mapping) {
+	if (!p2p_reachable(peer, pdev)) {
+		dev_warn_ratelimited(&pdev->dev, "%s is not reachable peer-to-peer from this device\n",
+				     pci_name(peer));
+		ret = -EOPNOTSUPP;
+		goto err_put;
+	}
+
+	new_mapping = kzalloc(sizeof(*new_mapping), GFP_KERNEL_ACCOUNT);
+	if (!new_mapping) {
 		ret = -ENOMEM;
 		goto err_put;
 	}
 
-	mutex_lock(&priv->mutex);
+	mutex_lock(&pci_bar_mappings_lock);
 
-	mapping = dma_map_resource(&priv->device->pdev->dev, phys_addr, in.length, DMA_BIDIRECTIONAL, 0);
-	ret = dma_mapping_error(&priv->device->pdev->dev, mapping);
+	if (!READ_ONCE(peer->dev.driver)) {
+		ret = -EINVAL;
+		goto err_unlock;
+	}
+
+	list_for_each_entry(m, &pci_bar_mappings, list) {
+		if (m->priv != priv)
+			continue;
+		if (phys_addr < m->phys_addr + m->size && m->phys_addr < phys_addr + in.length) {
+			ret = -EEXIST;
+			goto err_unlock;
+		}
+		count++;
+	}
+	if (count >= MAX_PCI_BAR_MAPPINGS_PER_FD) {
+		ret = -ENOSPC;
+		goto err_unlock;
+	}
+
+	// The device only writes the window (e.g. a doorbell): map it write-only.
+	mapping = dma_map_resource(&pdev->dev, phys_addr, in.length, DMA_FROM_DEVICE, 0);
+	ret = dma_mapping_error(&pdev->dev, mapping);
 	if (ret != 0)
 		goto err_unlock;
 
-	peer_mapping->mapped_address = mapping;
-	peer_mapping->size = in.length;
-	peer_mapping->peer_pdev = peer;	// keeps the reference taken by pci_get_domain_bus_and_slot
+	id = ++pci_bar_mapping_next_id;
+	new_mapping->priv = priv;
+	new_mapping->peer = peer;	// keeps the reference taken by pci_get_domain_bus_and_slot
+	new_mapping->id = id;
+	new_mapping->phys_addr = phys_addr;
+	new_mapping->dma_address = mapping;
+	new_mapping->size = in.length;
+	list_add(&new_mapping->list, &pci_bar_mappings);
 
+	mutex_unlock(&pci_bar_mappings_lock);
+
+	// Outside the lock: a faulting copy must not stall the bus notifier. The notifier may free
+	// the entry meanwhile, so on failure find it again by id.
 	out.dma_address = mapping;
 	if (copy_to_user(&arg->out, &out, sizeof(out)) != 0) {
-		ret = -EFAULT;
-		goto err_dma_unmap;
+		mutex_lock(&pci_bar_mappings_lock);
+		list_for_each_entry(m, &pci_bar_mappings, list) {
+			if (m->id == id) {
+				pci_bar_mapping_free(m);
+				break;
+			}
+		}
+		mutex_unlock(&pci_bar_mappings_lock);
+		return -EFAULT;
 	}
 
-	list_add(&peer_mapping->list, &priv->peer_mappings);
-	mutex_unlock(&priv->mutex);
-
-	dev_info_ratelimited(&priv->device->pdev->dev, "mapped %s BAR%u [0x%llx, +0x%llx) (phys %pa) for P2P at dma 0x%llx\n",
-		 pci_name(peer), in.bar_index, in.bar_offset, in.length, &phys_addr, (u64)mapping);
+	dev_info_ratelimited(&pdev->dev, "mapped %s BAR%u [0x%llx, +0x%llx) for P2P at dma 0x%llx\n",
+			     pci_name(peer), in.bar_index, in.bar_offset, in.length,
+			     (u64)mapping);
+	dev_dbg(&pdev->dev, "%s BAR%u window is at phys %pa\n", pci_name(peer), in.bar_index,
+		&phys_addr);
 	return 0;
 
-err_dma_unmap:
-	dma_unmap_resource(&priv->device->pdev->dev, mapping, in.length, DMA_BIDIRECTIONAL, 0);
 err_unlock:
-	mutex_unlock(&priv->mutex);
-	kfree(peer_mapping);
+	mutex_unlock(&pci_bar_mappings_lock);
+	kfree(new_mapping);
 err_put:
 	pci_dev_put(peer);
 	return ret;
@@ -2011,10 +2158,10 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 		unpin_pinned_page_range(priv, pinning);
 	}
 
+	pci_bar_mappings_cleanup(priv);
+
 	list_for_each_entry_safe(peer_mapping, tmp_peer_mapping, &priv->peer_mappings, list) {
 		dma_unmap_resource(&priv->device->pdev->dev, peer_mapping->mapped_address, peer_mapping->size, DMA_BIDIRECTIONAL, 0);
-		if (peer_mapping->peer_pdev)
-			pci_dev_put(peer_mapping->peer_pdev);
 
 		list_del(&peer_mapping->list);
 		kfree(peer_mapping);

@@ -373,11 +373,10 @@ struct tenstorrent_configure_tlb {
  * On close, the driver performs every enabled write, then reads back each
  * action's @addr, or with TENSTORRENT_NOC_CLEANUP_WAIT polls its @wait_addr,
  * before it releases the fd's pinned pages and DMA buffers. A WAIT action is
- * acknowledged once the 32-bit value at @wait_addr differs from @wait_value
- * (0xFFFFFFFF never counts, as the device may be unreachable). All actions
- * share one deadline, set by the noc_cleanup_timeout_ms module parameter.
- * If any WAIT action is not acknowledged by then, the driver logs it and
- * releases the memory anyway.
+ * acknowledged once the 32-bit value at @wait_addr equals @wait_value. All
+ * actions share one deadline, set by the noc_cleanup_timeout_ms module
+ * parameter. If any WAIT action is not acknowledged by then, the driver logs
+ * it and releases the memory anyway.
  *
  * Nothing is written or waited for if the device was reset since the fd was
  * opened.
@@ -395,8 +394,10 @@ struct tenstorrent_configure_tlb {
  * @data: Data to write to the NOC tile; upper 32 bits are ignored.
  * @wait_addr: With TENSTORRENT_NOC_CLEANUP_WAIT, the address on the same tile
  *             and NOC to poll; must be 4-byte aligned. Otherwise must be 0.
- * @wait_value: With TENSTORRENT_NOC_CLEANUP_WAIT, the value @wait_addr holds
- *              until the action is acknowledged. Otherwise must be 0.
+ * @wait_value: With TENSTORRENT_NOC_CLEANUP_WAIT, the value the device writes
+ *              to @wait_addr to acknowledge the action; must not be
+ *              0xFFFFFFFF, which is what a read of an unreachable device
+ *              returns. Otherwise must be 0.
  * @reserved1: Must be 0.
  */
 #define TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES 16

@@ -4,11 +4,12 @@
 // Verify that SET_NOC_CLEANUP accepts the original 32-byte structure, which
 // selects action 0 and ignores the old reserved field.
 // Verify that SET_NOC_CLEANUP rejects unknown flags, an out-of-range index,
-// WAIT with the original structure, a misaligned wait_addr, wait fields
-// without WAIT, nonzero reserved1 and an unknown argsz.
+// WAIT with the original structure, a misaligned wait_addr, a wait_value of
+// 0xFFFFFFFF, wait fields without WAIT, nonzero reserved1 and an unknown
+// argsz.
 // Verify that close() of a killed process blocks until every WAIT action is
 // acknowledged, keeping the fd's pinned pages until then; that its writes
-// land before it waits; and that 0xFFFFFFFF does not acknowledge.
+// land before it waits; and that only wait_value acknowledges.
 // Verify that an unacknowledged action makes close() give up after
 // noc_cleanup_timeout_ms and release the pages.
 
@@ -40,8 +41,8 @@ namespace
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t cleanup_data = 0xC1EA0001;	// Written by close()
-constexpr uint32_t attached = 0xA77AC4ED;	// wait_value: still attached
-constexpr uint32_t freed = 0xF2EED000;		// The device's acknowledgement
+constexpr uint32_t attached = 0xA77AC4ED;	// Before the acknowledgement
+constexpr uint32_t freed = 0xF2EED000;		// wait_value: the acknowledgement
 constexpr size_t pin_size = 16 << 20;
 constexpr auto still_blocked = std::chrono::milliseconds(300);
 
@@ -125,7 +126,7 @@ tenstorrent_set_noc_cleanup wait_action(uint32_t index, const Target &t)
     nc.addr = t.addr;
     nc.data = cleanup_data;
     nc.wait_addr = t.addr + 4;
-    nc.wait_value = attached;
+    nc.wait_value = freed;
     return nc;
 }
 
@@ -182,6 +183,11 @@ void VerifyBadArgs(const EnumeratedDevice &dev)
     nc.wait_addr += 2;
     if (set_noc_cleanup(fd.get(), nc) != EINVAL)
         THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted a misaligned wait_addr");
+
+    nc = wait_action(0, t);
+    nc.wait_value = 0xFFFFFFFF;
+    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted a wait_value of 0xFFFFFFFF");
 
     nc = wait_action(0, t);
     nc.flags = 0;
@@ -342,9 +348,10 @@ void VerifyWaitAcknowledged(const EnumeratedDevice &dev, size_t n)
     if (read32(dev, extra, 0) != cleanup_data)
         THROW_TEST_FAILURE("Plain cleanup write did not land");
 
-    // What a read of an unreachable device returns is no acknowledgement.
-    write32(dev, ts[0], 4, 0xFFFFFFFF);
-    expect_blocked(client, pins_before, "on 0xFFFFFFFF");
+    // A change to anything but wait_value, such as a new client's attach,
+    // is no acknowledgement.
+    write32(dev, ts[0], 4, attached + 1);
+    expect_blocked(client, pins_before, "on a value other than wait_value");
 
     for (size_t i = 0; i + 1 < ts.size(); i++) {
         write32(dev, ts[i], 4, freed);

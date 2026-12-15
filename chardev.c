@@ -711,7 +711,9 @@ static long ioctl_set_noc_cleanup(struct chardev_private *priv,
 	if (data.addr & 0x3)
 		return -EINVAL;
 
-	if (wait && (data.wait_addr & 0x3))
+	// All-ones is what a read of an unreachable device returns, so it
+	// cannot be an acknowledgement.
+	if (wait && ((data.wait_addr & 0x3) || data.wait_value == U32_MAX))
 		return -EINVAL;
 
 	if (!wait && (data.wait_addr != 0 || data.wait_value != 0))
@@ -1631,9 +1633,8 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 	for (;;) {
 		for_each_set_bit(i, pending, TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES) {
 			e = &priv->noc_cleanup[i];
-			// All-ones is what a read of an unreachable device returns.
 			if (cls->noc_read(tt_dev, e->x, e->y, e->wait_addr, &val, sizeof(val), e->noc) == 0 &&
-			    val != e->wait_value && val != U32_MAX)
+			    val == e->wait_value)
 				__clear_bit(i, pending);
 		}
 

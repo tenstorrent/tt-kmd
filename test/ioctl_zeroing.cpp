@@ -104,4 +104,5 @@ void TestIoctlZeroing(const EnumeratedDevice &dev)
     TestPinPagesZeroing(dev_fd.get());
     TestLockCtlZeroing(dev_fd.get());
     // TENSTORRENT_IOCTL_MAP_PEER_BAR does not zero.
+    // TENSTORRENT_IOCTL_MAP_PCI_BAR does not zero.
 }

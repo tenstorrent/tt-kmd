@@ -193,6 +193,24 @@ void TestMapPeerBarOverrun(int fd)
     CHECK_IOCTL_OVERRUN_ERROR(fd, TENSTORRENT_IOCTL_MAP_PEER_BAR, in, EINVAL);
 }
 
+void TestMapPciBarOverrun(int fd, const PciBusDeviceFunction &self)
+{
+    // TENSTORRENT_IOCTL_MAP_PCI_BAR doesn't have output_size_bytes, and mapping
+    // this device is refused, so we can only test that it rejects the input
+    // without EFAULT.
+
+    tenstorrent_map_pci_bar_in in{};
+
+    in.pci_domain = self.domain;
+    in.pci_bus = self.bus;
+    in.pci_devfn = (self.device << 3) | self.function;
+    in.bar_index = 0;
+    in.bar_offset = 0;
+    in.length = page_size();
+
+    CHECK_IOCTL_OVERRUN_ERROR(fd, TENSTORRENT_IOCTL_MAP_PCI_BAR, in, EINVAL);
+}
+
 }
 
 void TestIoctlOverrun(const EnumeratedDevice &dev)
@@ -209,4 +227,5 @@ void TestIoctlOverrun(const EnumeratedDevice &dev)
     TestPinPagesOverrun(dev_fd.get());
     TestLockCtlOverrun(dev_fd.get());
     TestMapPeerBarOverrun(dev_fd.get());
+    TestMapPciBarOverrun(dev_fd.get(), dev.location);
 }

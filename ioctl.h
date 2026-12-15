@@ -413,6 +413,12 @@ struct tenstorrent_set_noc_cleanup {
  *   last client closes, the device will return to low power.
  * - If power_policy is disabled, no aggregation is triggered on close.
  *
+ * After a reset:
+ * - A reset returns firmware to its default power state. If power_policy is
+ *   enabled, POST_RESET and RESTORE_STATE recompute the aggregated state from
+ *   the fds opened since the reset and send it, as probe does. With none, the
+ *   device returns to low power.
+ *
  * @argsz: Must be sizeof(struct tenstorrent_power_state).
  * @flags: Reserved for future use, must be 0.
  * @reserved0: Must be 0.

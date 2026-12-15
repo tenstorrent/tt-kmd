@@ -52,7 +52,7 @@ MODULE_PARM_DESC(auto_reset_timeout, "Timeout duration in seconds for M3 auto re
 
 bool power_policy = true;
 module_param(power_policy, bool, 0444);
-MODULE_PARM_DESC(power_policy, "Enable power policy: low power at probe, re-aggregate on close (default=on).");
+MODULE_PARM_DESC(power_policy, "Enable power policy: low power at probe and after reset, re-aggregate on close (default=on).");
 
 bool fw_logging = true;
 module_param(fw_logging, bool, 0444);

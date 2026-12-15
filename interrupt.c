@@ -67,8 +67,8 @@ bool tenstorrent_enable_interrupts(struct tenstorrent_device *tt_dev)
 		enable_interrupts(tt_dev, 1, PCI_IRQ_ALL_TYPES);
 
 	if (tt_dev->interrupt_enabled && tt_dev->interrupt_vectors < max_vectors)
-		dev_info(&tt_dev->pdev->dev, "Got %u of %u interrupt vectors\n",
-			 tt_dev->interrupt_vectors, max_vectors);
+		dev_dbg(&tt_dev->pdev->dev, "Got %u of %u interrupt vectors\n",
+			tt_dev->interrupt_vectors, max_vectors);
 
 	return tt_dev->interrupt_enabled;
 }

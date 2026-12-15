@@ -429,7 +429,7 @@ jobs:
           merge-multiple: true
 
       - name: Scan and publish to Cloudsmith
-        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0
+        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release, commit 9a8a5ae8146de1994a25301ea4946aae13948a7a
         with:
           files: |
             dist/*.deb
@@ -441,4 +441,11 @@ jobs:
             fedora/41
             fedora/42
           service-account: tt-github-action
+          # testing: replace a package of the same name and version, so that
+          # "Re-run failed jobs" can finish after a partial publish.
+          # main: never replace. After a partial publish to main, a re-run fails
+          # as duplicate for the packages that are already there. Delete the
+          # partly published packages in Cloudsmith and re-run the job, or
+          # publish the missing package by hand.
+          republish: ${{ steps.target.outputs.repository == 'testing' }}
           cycode-client-id: ${{ vars.CYCODE_CLIENT_ID }}

@@ -63,6 +63,9 @@ long ioctl_unimport_dmabuf(struct chardev_private *priv,
 
 int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma);
 void tenstorrent_memory_cleanup(struct chardev_private *priv);
+
+// Drops every dma-buf import of the fd. Caller holds priv->mutex.
+void tenstorrent_release_dmabuf_imports(struct chardev_private *priv);
 void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev);
 void tenstorrent_forget_iatus(struct tenstorrent_device *tt_dev);
 void tenstorrent_remove_memory_cleanup(struct tenstorrent_device *tt_dev);

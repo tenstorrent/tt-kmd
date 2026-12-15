@@ -500,9 +500,8 @@ struct tenstorrent_export_tlb_dmabuf {
  * until the import is removed with UNIMPORT_DMABUF or this fd is closed,
  * whatever the exporting process does with its own fds. While it exists, a
  * destructive RESET_DEVICE of the exporting device returns -EBUSY (see
- * EXPORT_TLB_DMABUF). Imports are dropped when this device is removed. After a
- * reset of this device, this fd can no longer UNIMPORT_DMABUF, so its imports,
- * and the refusal of the exporter's reset, last until it is closed.
+ * EXPORT_TLB_DMABUF). Imports are dropped when this device is removed, and when
+ * a reset of this device invalidates this fd.
  *
  * If the exporting device is removed or suspended, the mapping is removed and
  * this device's later DMA to it faults in the IOMMU.

@@ -1683,8 +1683,7 @@ long ioctl_unimport_dmabuf(struct chardev_private *priv, struct tenstorrent_unim
 	return ret;
 }
 
-// Caller holds priv->mutex.
-static void release_dmabuf_imports(struct chardev_private *priv)
+void tenstorrent_release_dmabuf_imports(struct chardev_private *priv)
 {
 	struct tt_dmabuf_import *imp, *tmp;
 
@@ -1721,7 +1720,7 @@ long ioctl_unimport_dmabuf(struct chardev_private *priv, struct tenstorrent_unim
 	return -EOPNOTSUPP;
 }
 
-static void release_dmabuf_imports(struct chardev_private *priv)
+void tenstorrent_release_dmabuf_imports(struct chardev_private *priv)
 {
 }
 
@@ -2077,7 +2076,7 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 		kfree(peer_mapping);
 	}
 
-	release_dmabuf_imports(priv);
+	tenstorrent_release_dmabuf_imports(priv);
 
 	mutex_unlock(&priv->mutex);
 }

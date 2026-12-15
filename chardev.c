@@ -272,12 +272,13 @@ static void bump_reset_gen(struct chardev_private *priv)
 	arc_msg_reset_scrub(tt_dev);
 }
 
-// Reclaim TLB windows from fds this reset invalidated.
-// An invalidated fd can only free its windows at close(), which a wedged
-// process may never reach, leaking windows until the pool is exhausted.
+// Reclaim TLB windows and dma-buf imports from fds this reset invalidated.
+// An invalidated fd can only free them at close(), which a wedged process may
+// never reach, leaking windows until the pool is exhausted and, through the
+// imports, keeping other devices' exported windows and their resets blocked.
 // Caller holds reset_rwsem exclusive and has already called bump_reset_gen()
 // and tenstorrent_vma_zap().
-static void tenstorrent_reset_reclaim_tlbs(struct tenstorrent_device *tt_dev)
+static void tenstorrent_reset_reclaim(struct tenstorrent_device *tt_dev)
 {
 	struct chardev_private *priv;
 	long gen = atomic_long_read(&tt_dev->reset_gen);
@@ -295,6 +296,10 @@ static void tenstorrent_reset_reclaim_tlbs(struct tenstorrent_device *tt_dev)
 			clear_bit(bitpos, priv->tlbs);
 		}
 		mutex_unlock(&priv->tlb_mutex);
+
+		mutex_lock(&priv->mutex);
+		tenstorrent_release_dmabuf_imports(priv);
+		mutex_unlock(&priv->mutex);
 	}
 	mutex_unlock(&tt_dev->chardev_mutex);
 }
@@ -448,13 +453,13 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_CONFIG_WRITE) {
 		bump_reset_gen(priv);
 		tenstorrent_vma_zap(tt_dev);
-		tenstorrent_reset_reclaim_tlbs(tt_dev);
+		tenstorrent_reset_reclaim(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = pcie_timer_interrupt(pdev);
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_USER_RESET) {
 		bump_reset_gen(priv);
 		tenstorrent_vma_zap(tt_dev);
-		tenstorrent_reset_reclaim_tlbs(tt_dev);
+		tenstorrent_reset_reclaim(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = set_reset_marker(pdev);
 		priv->device->needs_hw_init = true;
@@ -462,7 +467,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_ASIC_RESET) {
 		bump_reset_gen(priv);
 		tenstorrent_vma_zap(tt_dev);
-		tenstorrent_reset_reclaim_tlbs(tt_dev);
+		tenstorrent_reset_reclaim(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = priv->device->dev_class->reset(priv->device, in.flags);
 		priv->device->needs_hw_init = true;
@@ -470,7 +475,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET) {
 		bump_reset_gen(priv);
 		tenstorrent_vma_zap(tt_dev);
-		tenstorrent_reset_reclaim_tlbs(tt_dev);
+		tenstorrent_reset_reclaim(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = priv->device->dev_class->reset(priv->device, in.flags);
 		priv->device->needs_hw_init = true;

@@ -504,11 +504,11 @@ struct tenstorrent_export_tlb_dmabuf {
  * reset of this device, this fd can no longer UNIMPORT_DMABUF, so its imports,
  * and the refusal of the exporter's reset, last until it is closed.
  *
- * If the exporting device is removed or suspended, the mapping is removed.
- * That stops late DMA only behind a translating IOMMU, so stop this device's
- * traffic to the window before the exporter can go away.
+ * If the exporting device is removed or suspended, the mapping is removed and
+ * this device's later DMA to it faults in the IOMMU.
  *
- * Requires Linux >= 5.8; older kernels return -EOPNOTSUPP.
+ * An import can only be taken away if an IOMMU translates this device's DMA,
+ * so without one, and on Linux < 5.8, this returns -EOPNOTSUPP.
  *
  * @argsz: Must be sizeof(struct tenstorrent_import_dmabuf).
  * @flags: Reserved for future use, must be 0.
@@ -529,10 +529,9 @@ struct tenstorrent_import_dmabuf {
 /**
  * TENSTORRENT_IOCTL_UNIMPORT_DMABUF - remove an import of this fd
  *
- * Unmaps the window and drops the import's reference on the dma-buf. Stop this
- * device's DMA into the window first: without a translating IOMMU, later
- * traffic lands in whatever the window is reallocated to. Returns -ENOENT if
- * this fd has no import with @id.
+ * Unmaps the window, so this device's later DMA to it faults in the IOMMU, and
+ * drops the import's reference on the dma-buf. Returns -ENOENT if this fd has
+ * no import with @id.
  *
  * @argsz: Must be sizeof(struct tenstorrent_unimport_dmabuf).
  * @flags: Reserved for future use, must be 0.

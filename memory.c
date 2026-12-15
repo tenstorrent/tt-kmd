@@ -1489,6 +1489,29 @@ struct tt_dmabuf_import {
 	u32 id;
 };
 
+// Only an IOMMU that translates the device's DMA can take an import away: the
+// chip addresses the bus directly, so without one an unmap stops nothing.
+static bool tt_dma_is_translated(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+	return domain && (domain->type & __IOMMU_DOMAIN_PAGING);
+}
+
+// Unmaps and returns only once the device can no longer reach the buffer. The
+// DMA API may batch IOTLB invalidations, which would leave the translation
+// usable for milliseconds after the unmap.
+static void tt_dmabuf_import_unmap(struct tt_dmabuf_import *imp)
+{
+	struct dma_buf_attachment *attach = imp->attach;
+
+	dma_resv_assert_held(attach->dmabuf->resv);
+
+	dma_buf_unmap_attachment(attach, imp->sgt, DMA_BIDIRECTIONAL);
+	imp->sgt = NULL;
+	iommu_flush_iotlb_all(iommu_get_domain_for_dev(attach->dev));
+}
+
 // The exporter is revoking the buffer (it is pinned, so it never moves). A
 // device's DMA cannot be paused to wait for a new mapping, so the mapping is
 // dropped for good, within the call as dma_buf_invalidate_mappings() requires.
@@ -1498,10 +1521,8 @@ static void tt_dmabuf_import_invalidate(struct dma_buf_attachment *attach)
 
 	dma_resv_assert_held(attach->dmabuf->resv);
 
-	if (imp->sgt) {
-		dma_buf_unmap_attachment(attach, imp->sgt, DMA_BIDIRECTIONAL);
-		imp->sgt = NULL;
-	}
+	if (imp->sgt)
+		tt_dmabuf_import_unmap(imp);
 }
 
 static const struct dma_buf_attach_ops tt_dmabuf_import_ops = {
@@ -1521,7 +1542,7 @@ static void tt_dmabuf_import_free(struct tt_dmabuf_import *imp)
 
 	dma_resv_lock(dmabuf->resv, NULL);
 	if (imp->sgt)
-		dma_buf_unmap_attachment(attach, imp->sgt, DMA_BIDIRECTIONAL);
+		tt_dmabuf_import_unmap(imp);
 	dma_buf_unpin(attach);
 	dma_resv_unlock(dmabuf->resv);
 
@@ -1545,6 +1566,9 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 
 	if (in.argsz != sizeof(in) || in.flags != 0)
 		return -EINVAL;
+
+	if (!tt_dma_is_translated(&tt_dev->pdev->dev))
+		return -EOPNOTSUPP;
 
 	dmabuf = dma_buf_get(in.dmabuf_fd);
 	if (IS_ERR(dmabuf))

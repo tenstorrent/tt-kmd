@@ -32,6 +32,7 @@
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
 #define TENSTORRENT_IOCTL_READ_EVENTS		_IO(TENSTORRENT_IOCTL_MAGIC, 20)
+#define TENSTORRENT_IOCTL_SET_NOC_CLEANUP2		_IO(TENSTORRENT_IOCTL_MAGIC, 21)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -366,44 +367,70 @@ struct tenstorrent_configure_tlb {
  * cleanup mechanism for device-side software in case the host-side userspace
  * application terminates abnormally (e.g. segfault, OOM killer).
  *
- * An fd holds up to TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES actions, selected by
- * @index. A previously registered action can be cleared by setting @enabled
- * to 0.
+ * A previously registered action can be cleared by setting @enabled to 0.
+ *
+ * This sets action 0 of TENSTORRENT_IOCTL_SET_NOC_CLEANUP2, without
+ * TENSTORRENT_NOC_CLEANUP_WAIT.
+ *
+ * @argsz: Must be sizeof(struct tenstorrent_set_noc_cleanup).
+ * @flags: Reserved for future use, must be 0.
+ * @enabled: Set to 1 to register the action, or 0 to clear it.
+ * @x: X coordinate of the NOC tile to write to.
+ * @y: Y coordinate of the NOC tile to write to.
+ * @noc: NOC ID to write to; must be 0 or 1.
+ * @addr: NOC address to write to; must be 4-byte aligned.
+ * @data: Data to write to the NOC tile; upper 32 bits are ignored.
+ */
+struct tenstorrent_set_noc_cleanup {
+	__u32 argsz;
+	__u32 flags;
+	__u8 enabled;
+	__u8 x;
+	__u8 y;
+	__u8 noc;
+	__u32 reserved0;
+	__u64 addr;
+	__u64 data;
+};
+
+/**
+ * TENSTORRENT_IOCTL_SET_NOC_CLEANUP2 - Register one of several cleanup actions
+ *
+ * Like TENSTORRENT_IOCTL_SET_NOC_CLEANUP, but an fd holds up to
+ * TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES actions, selected by @index, and an
+ * action can wait for the device to acknowledge it.
  *
  * On close, the driver performs every enabled write, then reads back each
  * action's @addr, or with TENSTORRENT_NOC_CLEANUP_WAIT polls its @wait_addr,
  * before it releases the fd's pinned pages and DMA buffers. A WAIT action is
  * acknowledged once the 32-bit value at @wait_addr equals @wait_value. All
  * actions share one deadline, set by the noc_cleanup_timeout_ms module
- * parameter. If any WAIT action is not acknowledged by then, the driver logs
- * it and releases the memory anyway.
+ * parameter. If any WAIT action is not acknowledged by then, or a read
+ * returns 0xFFFFFFFF (the device is unreachable), the driver logs it and
+ * releases the memory without further reads.
  *
  * Nothing is written or waited for if the device was reset since the fd was
  * opened.
  *
- * @argsz: sizeof(struct tenstorrent_set_noc_cleanup), or 32 for the original
- *         structure, which ends at @data and always selects action 0.
+ * @argsz: Must be sizeof(struct tenstorrent_set_noc_cleanup2).
  * @flags: 0 or TENSTORRENT_NOC_CLEANUP_WAIT.
  * @enabled: Set to 1 to register the action, or 0 to clear it.
  * @x: X coordinate of the NOC tile to write to.
  * @y: Y coordinate of the NOC tile to write to.
  * @noc: NOC ID to write to; must be 0 or 1.
- * @index: Action to set, below TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES. Ignored
- *         when @argsz is 32.
+ * @index: Action to set, below TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES.
  * @addr: NOC address to write to; must be 4-byte aligned.
- * @data: Data to write to the NOC tile; upper 32 bits are ignored.
  * @wait_addr: With TENSTORRENT_NOC_CLEANUP_WAIT, the address on the same tile
  *             and NOC to poll; must be 4-byte aligned. Otherwise must be 0.
+ * @data: Data to write to the NOC tile.
  * @wait_value: With TENSTORRENT_NOC_CLEANUP_WAIT, the value the device writes
  *              to @wait_addr to acknowledge the action; must not be
- *              0xFFFFFFFF, which is what a read of an unreachable device
- *              returns. Otherwise must be 0.
- * @reserved1: Must be 0.
+ *              0xFFFFFFFF. Otherwise must be 0.
  */
 #define TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES 16
 #define TENSTORRENT_NOC_CLEANUP_WAIT (1U << 0)
 
-struct tenstorrent_set_noc_cleanup {
+struct tenstorrent_set_noc_cleanup2 {
 	__u32 argsz;
 	__u32 flags;
 	__u8 enabled;
@@ -412,10 +439,9 @@ struct tenstorrent_set_noc_cleanup {
 	__u8 noc;
 	__u32 index;
 	__u64 addr;
-	__u64 data;
 	__u64 wait_addr;
+	__u32 data;
 	__u32 wait_value;
-	__u32 reserved1;
 };
 
 /**

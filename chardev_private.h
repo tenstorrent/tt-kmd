@@ -57,7 +57,7 @@ struct tenstorrent_mmap_vma {
 	};
 };
 
-// One registered TENSTORRENT_IOCTL_SET_NOC_CLEANUP action.
+// One registered TENSTORRENT_IOCTL_SET_NOC_CLEANUP2 action.
 struct noc_cleanup_entry {
 	bool enabled;
 	bool wait;

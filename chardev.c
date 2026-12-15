@@ -659,89 +659,104 @@ static long ioctl_lock_ctl(struct chardev_private *priv, struct tenstorrent_lock
 	return 0;
 }
 
-// The structure before index became meaningful and the WAIT fields were added.
-#define NOC_CLEANUP_ARGSZ_V1 offsetofend(struct tenstorrent_set_noc_cleanup, data)
-
-static long ioctl_set_noc_cleanup(struct chardev_private *priv,
-			   struct tenstorrent_set_noc_cleanup __user *arg)
+// Validate and store one action; shared by both SET_NOC_CLEANUP ioctls.
+static long set_noc_cleanup(struct chardev_private *priv, const struct tenstorrent_set_noc_cleanup2 *data)
 {
 	struct tenstorrent_device *tt_dev = priv->device;
-	struct tenstorrent_set_noc_cleanup data = {0};
-	bool wait;
-	u32 argsz;
+	bool wait = data->flags & TENSTORRENT_NOC_CLEANUP_WAIT;
 
 	// First, ensure the underlying device class supports this operation.
 	if (!tt_dev->dev_class->noc_write32 || !tt_dev->dev_class->noc_read)
 		return -EOPNOTSUPP;
 
-	if (get_user(argsz, &arg->argsz) != 0)
-		return -EFAULT;
-
-	// The `argsz` field allows the kernel to validate that the userspace caller
-	// has the same understanding of the structure size. Each version of the
-	// structure must match exactly.
-	if (argsz != NOC_CLEANUP_ARGSZ_V1 && argsz != sizeof(data))
+	if (data->flags & ~TENSTORRENT_NOC_CLEANUP_WAIT)
 		return -EINVAL;
 
-	if (copy_from_user(&data, arg, argsz) != 0)
-		return -EFAULT;
-
-	// The original structure had a reserved field, never checked, in the
-	// place of index, and no flags.
-	if (argsz == NOC_CLEANUP_ARGSZ_V1) {
-		data.index = 0;
-		if (data.flags != 0)
-			return -EINVAL;
-	}
-
-	// Validate reserved fields to ensure future compatibility.
-	if ((data.flags & ~TENSTORRENT_NOC_CLEANUP_WAIT) || data.reserved1 != 0)
-		return -EINVAL;
-
-	wait = data.flags & TENSTORRENT_NOC_CLEANUP_WAIT;
-
-	if (data.index >= TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES)
+	if (data->index >= TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES)
 		return -EINVAL;
 
 	// The `enabled` field acts as a boolean; reject other values.
-	if (data.enabled > 1)
+	if (data->enabled > 1)
 		return -EINVAL;
 
 	// Address must be 4-byte aligned.
-	if (data.addr & 0x3)
+	if (data->addr & 0x3)
 		return -EINVAL;
 
 	// All-ones is what a read of an unreachable device returns, so it
 	// cannot be an acknowledgement.
-	if (wait && ((data.wait_addr & 0x3) || data.wait_value == U32_MAX))
+	if (wait && ((data->wait_addr & 0x3) || data->wait_value == U32_MAX))
 		return -EINVAL;
 
-	if (!wait && (data.wait_addr != 0 || data.wait_value != 0))
+	if (!wait && (data->wait_addr != 0 || data->wait_value != 0))
 		return -EINVAL;
 
 	// NOC must be either 0 or 1.
-	if (data.noc > 1)
+	if (data->noc > 1)
 		return -EINVAL;
 
 	// TODO: Implement a more robust coordinate validation scheme.
-	if (data.x > 63 || data.y > 63)
+	if (data->x > 63 || data->y > 63)
 		return -EINVAL;
 
 	mutex_lock(&priv->mutex);
-	priv->noc_cleanup[data.index] = (struct noc_cleanup_entry) {
-		.enabled = data.enabled,
+	priv->noc_cleanup[data->index] = (struct noc_cleanup_entry) {
+		.enabled = data->enabled,
 		.wait = wait,
+		.x = data->x,
+		.y = data->y,
+		.noc = data->noc,
+		.addr = data->addr,
+		.data = data->data,
+		.wait_addr = data->wait_addr,
+		.wait_value = data->wait_value,
+	};
+	mutex_unlock(&priv->mutex);
+
+	return 0;
+}
+
+static long ioctl_set_noc_cleanup(struct chardev_private *priv,
+			   struct tenstorrent_set_noc_cleanup __user *arg)
+{
+	struct tenstorrent_set_noc_cleanup data = {0};
+
+	if (copy_from_user(&data, arg, sizeof(data)) != 0)
+		return -EFAULT;
+
+	// The `argsz` field allows the kernel to validate that the userspace caller
+	// has the same understanding of the structure size. For this specific
+	// version of the API, we require an exact match.
+	if (data.argsz != sizeof(data))
+		return -EINVAL;
+
+	// Validate reserved fields to ensure future compatibility.
+	if (data.flags != 0)
+		return -EINVAL;
+
+	// Action 0, without a wait. reserved0 was never checked, so it is ignored.
+	return set_noc_cleanup(priv, &(struct tenstorrent_set_noc_cleanup2) {
+		.enabled = data.enabled,
 		.x = data.x,
 		.y = data.y,
 		.noc = data.noc,
 		.addr = data.addr,
 		.data = data.data & 0xFFFFFFFF,
-		.wait_addr = data.wait_addr,
-		.wait_value = data.wait_value,
-	};
-	mutex_unlock(&priv->mutex);
+	});
+}
 
-	return 0;
+static long ioctl_set_noc_cleanup2(struct chardev_private *priv,
+				   struct tenstorrent_set_noc_cleanup2 __user *arg)
+{
+	struct tenstorrent_set_noc_cleanup2 data = {0};
+
+	if (copy_from_user(&data, arg, sizeof(data)) != 0)
+		return -EFAULT;
+
+	if (data.argsz != sizeof(data))
+		return -EINVAL;
+
+	return set_noc_cleanup(priv, &data);
 }
 
 // Validate the common header of a NOC read/write request. The two request
@@ -1345,6 +1360,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_set_noc_cleanup(priv, (struct tenstorrent_set_noc_cleanup __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_SET_NOC_CLEANUP2:
+			ret = ioctl_set_noc_cleanup2(priv, (struct tenstorrent_set_noc_cleanup2 __user *)arg);
+			break;
+
 		case TENSTORRENT_IOCTL_SET_POWER_STATE:
 			ret = ioctl_set_power_state(priv, (struct tenstorrent_power_state __user *)arg);
 			break;
@@ -1590,14 +1609,26 @@ static int tt_cdev_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
+// All-ones, or a failed read, means the device is unreachable.
+static u32 noc_cleanup_read32(struct tenstorrent_device *tt_dev, const struct noc_cleanup_entry *e, u64 addr)
+{
+	u32 val;
+
+	if (tt_dev->dev_class->noc_read(tt_dev, e->x, e->y, addr, &val, sizeof(val), e->noc) != 0)
+		return U32_MAX;
+
+	return val;
+}
+
 // Perform the fd's registered NOC writes, unless the device is gone, is
 // mid-reset, or was reset since the fd was opened.  Then confirm each write
 // landed: read back its address, or for a WAIT entry poll until the device
-// acknowledges it or noc_cleanup_timeout_ms passes.
+// acknowledges it or noc_cleanup_timeout_ms passes.  Stop reading at the first
+// sign that the device is unreachable, since repeated reads of a hung NOC can
+// destabilize the host.
 static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 {
 	struct tenstorrent_device *tt_dev = priv->device;
-	const struct tenstorrent_device_class *cls = tt_dev->dev_class;
 	DECLARE_BITMAP(pending, TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES);
 	unsigned int timeout_ms = READ_ONCE(noc_cleanup_timeout_ms);
 	struct noc_cleanup_entry *e;
@@ -1614,7 +1645,7 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 	for (i = 0; i < TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES; i++) {
 		e = &priv->noc_cleanup[i];
 		if (e->enabled)
-			cls->noc_write32(tt_dev, e->x, e->y, e->addr, e->data, e->noc);
+			tt_dev->dev_class->noc_write32(tt_dev, e->x, e->y, e->addr, e->data, e->noc);
 	}
 
 	for (i = 0; i < TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES; i++) {
@@ -1624,8 +1655,8 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 
 		if (e->wait)
 			__set_bit(i, pending);
-		else
-			cls->noc_read(tt_dev, e->x, e->y, e->addr, &val, sizeof(val), e->noc);
+		else if (noc_cleanup_read32(tt_dev, e, e->addr) == U32_MAX && e->data != U32_MAX)
+			goto unreachable;
 	}
 
 	deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -1633,8 +1664,10 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 	for (;;) {
 		for_each_set_bit(i, pending, TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES) {
 			e = &priv->noc_cleanup[i];
-			if (cls->noc_read(tt_dev, e->x, e->y, e->wait_addr, &val, sizeof(val), e->noc) == 0 &&
-			    val == e->wait_value)
+			val = noc_cleanup_read32(tt_dev, e, e->wait_addr);
+			if (val == U32_MAX)
+				goto unreachable;
+			if (val == e->wait_value)
 				__clear_bit(i, pending);
 		}
 
@@ -1652,6 +1685,13 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 		 "releasing its DMA memory anyway\n",
 		 pid_nr(priv->pid), priv->comm, timeout_ms,
 		 TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES, pending);
+	return;
+
+unreachable:
+	dev_warn(&tt_dev->pdev->dev,
+		 "NOC cleanup of pid %d (%s): read for entry %u returned all-ones; "
+		 "releasing its DMA memory without waiting\n",
+		 pid_nr(priv->pid), priv->comm, i);
 }
 
 static void tt_cdev_release_resource_locks(struct chardev_private *priv)

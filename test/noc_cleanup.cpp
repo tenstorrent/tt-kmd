@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: GPL-2.0-only
 
-// Verify that SET_NOC_CLEANUP accepts the original 32-byte structure, which
-// selects action 0 and ignores the old reserved field.
-// Verify that SET_NOC_CLEANUP rejects unknown flags, an out-of-range index,
-// WAIT with the original structure, a misaligned wait_addr, a wait_value of
-// 0xFFFFFFFF, wait fields without WAIT, nonzero reserved1 and an unknown
-// argsz.
+// Verify that SET_NOC_CLEANUP still ignores its reserved field, rejects
+// flags and any other argsz, and that its write lands on close().
+// Verify that SET_NOC_CLEANUP2 rejects unknown flags, an out-of-range index,
+// a misaligned wait_addr, a wait_value of 0xFFFFFFFF, wait fields without
+// WAIT and the old argsz.
 // Verify that close() of a killed process blocks until every WAIT action is
 // acknowledged, keeping the fd's pinned pages until then; that its writes
 // land before it waits; and that only wait_value acknowledges.
 // Verify that an unacknowledged action makes close() give up after
 // noc_cleanup_timeout_ms and release the pages.
+// Verify that an all-ones read makes close() give up at once.
 
 #include <chrono>
 #include <fstream>
@@ -114,9 +114,14 @@ int set_noc_cleanup(int fd, tenstorrent_set_noc_cleanup nc)
     return ioctl(fd, TENSTORRENT_IOCTL_SET_NOC_CLEANUP, &nc) == 0 ? 0 : errno;
 }
 
-tenstorrent_set_noc_cleanup wait_action(uint32_t index, const Target &t)
+int set_noc_cleanup2(int fd, tenstorrent_set_noc_cleanup2 nc)
 {
-    tenstorrent_set_noc_cleanup nc{};
+    return ioctl(fd, TENSTORRENT_IOCTL_SET_NOC_CLEANUP2, &nc) == 0 ? 0 : errno;
+}
+
+tenstorrent_set_noc_cleanup2 wait_action(uint32_t index, const Target &t)
+{
+    tenstorrent_set_noc_cleanup2 nc{};
     nc.argsz = sizeof(nc);
     nc.flags = TENSTORRENT_NOC_CLEANUP_WAIT;
     nc.enabled = 1;
@@ -130,7 +135,7 @@ tenstorrent_set_noc_cleanup wait_action(uint32_t index, const Target &t)
     return nc;
 }
 
-void VerifyOldArgsz(const EnumeratedDevice &dev)
+void VerifyOldIoctl(const EnumeratedDevice &dev)
 {
     Target t = targets(dev)[0];
     write32(dev, t, 0, 0);
@@ -138,77 +143,76 @@ void VerifyOldArgsz(const EnumeratedDevice &dev)
     {
         DevFd fd(dev.path);
         tenstorrent_set_noc_cleanup nc{};
-        nc.argsz = offsetof(tenstorrent_set_noc_cleanup, wait_addr);
+        nc.argsz = sizeof(nc);
         nc.enabled = 1;
         nc.x = t.x;
         nc.y = t.y;
-        nc.index = 0xFFFFFFFF;	// The old reserved field, never checked.
+        nc.reserved0 = 0xFFFFFFFF;	// Never checked.
         nc.addr = t.addr;
         nc.data = cleanup_data;
-        nc.wait_addr = 1;	// Beyond argsz, so never read.
+
+        nc.flags = TENSTORRENT_NOC_CLEANUP_WAIT;
+        if (set_noc_cleanup(fd.get(), nc) != EINVAL)
+            THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted a flag");
+        nc.flags = 0;
+
+        nc.argsz = sizeof(tenstorrent_set_noc_cleanup2);
+        if (set_noc_cleanup(fd.get(), nc) != EINVAL)
+            THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted the SET_NOC_CLEANUP2 argsz");
+        nc.argsz = sizeof(nc);
 
         if (set_noc_cleanup(fd.get(), nc) != 0)
-            THROW_TEST_FAILURE("SET_NOC_CLEANUP rejected the original structure");
+            THROW_TEST_FAILURE("SET_NOC_CLEANUP rejected a valid action");
     }
 
     if (read32(dev, t, 0) != cleanup_data)
-        THROW_TEST_FAILURE("Cleanup write from the original structure did not land");
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP write did not land");
 }
 
 void VerifyBadArgs(const EnumeratedDevice &dev)
 {
     Target t = targets(dev)[0];
     DevFd fd(dev.path);
-    tenstorrent_set_noc_cleanup nc;
+    tenstorrent_set_noc_cleanup2 nc;
 
     nc = wait_action(0, t);
-    if (set_noc_cleanup(fd.get(), nc) != 0)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP rejected a valid WAIT action");
+    if (set_noc_cleanup2(fd.get(), nc) != 0)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 rejected a valid WAIT action");
 
     nc = wait_action(0, t);
     nc.flags = 2;
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted an unknown flag");
+    if (set_noc_cleanup2(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 accepted an unknown flag");
 
     nc = wait_action(TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES, t);
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted an out-of-range index");
-
-    nc = wait_action(0, t);
-    nc.argsz = offsetof(tenstorrent_set_noc_cleanup, wait_addr);
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted WAIT with the original structure");
+    if (set_noc_cleanup2(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 accepted an out-of-range index");
 
     nc = wait_action(0, t);
     nc.wait_addr += 2;
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted a misaligned wait_addr");
+    if (set_noc_cleanup2(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 accepted a misaligned wait_addr");
 
     nc = wait_action(0, t);
     nc.wait_value = 0xFFFFFFFF;
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted a wait_value of 0xFFFFFFFF");
+    if (set_noc_cleanup2(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 accepted a wait_value of 0xFFFFFFFF");
 
     nc = wait_action(0, t);
     nc.flags = 0;
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted wait fields without WAIT");
+    if (set_noc_cleanup2(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 accepted wait fields without WAIT");
 
     nc = wait_action(0, t);
-    nc.reserved1 = 1;
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted nonzero reserved1");
-
-    nc = wait_action(0, t);
-    nc.argsz = sizeof(nc) + 8;
-    if (set_noc_cleanup(fd.get(), nc) != EINVAL)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP accepted an unknown argsz");
+    nc.argsz = sizeof(tenstorrent_set_noc_cleanup);
+    if (set_noc_cleanup2(fd.get(), nc) != EINVAL)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 accepted the SET_NOC_CLEANUP argsz");
 
     // Leave nothing for close() to wait on.
     nc = wait_action(0, t);
     nc.enabled = 0;
-    if (set_noc_cleanup(fd.get(), nc) != 0)
-        THROW_TEST_FAILURE("SET_NOC_CLEANUP failed to clear an action");
+    if (set_noc_cleanup2(fd.get(), nc) != 0)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 failed to clear an action");
 }
 
 // A process that registers a WAIT action on each of targets, plus a plain
@@ -234,11 +238,11 @@ public:
             char ok = 0;
 
             for (uint32_t i = 0; i < waits.size(); i++)
-                if (set_noc_cleanup(fd.get(), wait_action(i, waits[i])) != 0)
+                if (set_noc_cleanup2(fd.get(), wait_action(i, waits[i])) != 0)
                     _exit(1);
 
             if (extra) {
-                tenstorrent_set_noc_cleanup nc{};
+                tenstorrent_set_noc_cleanup2 nc{};
                 nc.argsz = sizeof(nc);
                 nc.enabled = 1;
                 nc.x = extra->x;
@@ -246,7 +250,7 @@ public:
                 nc.index = TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES - 1;
                 nc.addr = extra->addr;
                 nc.data = cleanup_data;
-                if (set_noc_cleanup(fd.get(), nc) != 0)
+                if (set_noc_cleanup2(fd.get(), nc) != 0)
                     _exit(1);
             }
 
@@ -397,13 +401,39 @@ void VerifyTimeout(const EnumeratedDevice &dev)
     std::cout << "NOC cleanup: unacknowledged close() returned after " << ms << " ms\n";
 }
 
+// Kill a client whose wait_addr reads all-ones, as from an unreachable device.
+void VerifyUnreachable(const EnumeratedDevice &dev)
+{
+    Target t = targets(dev)[0];
+
+    write32(dev, t, 4, 0xFFFFFFFF);
+
+    long pins_before = pinned_pages();
+    auto start = Clock::now();
+    {
+        Client client(dev, { t });
+        start = Clock::now();
+        client.kill9();
+        client.time_to_exit(std::chrono::milliseconds(timeout_ms() + 5000));
+    }
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+
+    if (ms >= long(timeout_ms()) / 2)
+        THROW_TEST_FAILURE("close() kept polling after an all-ones read");
+    if (still_pinned(pins_before))
+        THROW_TEST_FAILURE("Pages still pinned after an all-ones read");
+
+    std::cout << "NOC cleanup: all-ones close() returned after " << ms << " ms\n";
+}
+
 } // namespace
 
 void TestNocCleanup(const EnumeratedDevice &dev)
 {
-    VerifyOldArgsz(dev);
+    VerifyOldIoctl(dev);
     VerifyBadArgs(dev);
     VerifyWaitAcknowledged(dev, 1);
     VerifyWaitAcknowledged(dev, 3);
     VerifyTimeout(dev);
+    VerifyUnreachable(dev);
 }

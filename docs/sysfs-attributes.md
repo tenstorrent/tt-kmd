@@ -51,22 +51,131 @@ it.
 
 ### Available Attributes
 
-| sysfs Filename       | Description                                           | Device Support |
-|----------------------|-------------------------------------------------------|----------------|
-| `tt_aiclk`           | Current AI clock frequency in MHz                     | BH, WH         |
-| `tt_axiclk`          | Current AXI clock frequency in MHz                    | BH, WH         |
-| `tt_arcclk`          | Current ARC clock frequency in MHz                    | BH, WH         |
-| `tt_serial`          | Board serial number (hex)                             | BH, WH         |
-| `tt_card_type`       | Card type identifier (e.g., "p150a", "n150")          | BH, WH         |
-| `tt_asic_id`         | ASIC identifier (hex)                                 | BH, WH         |
-| `tt_fw_bundle_ver`   | Firmware bundle version                               | BH, WH         |
-| `tt_m3app_fw_ver`    | M3 application firmware version                       | BH, WH         |
-| `tt_m3bl_fw_ver`     | M3 bootloader firmware version                        | WH             |
-| `tt_arc_fw_ver`      | ARC firmware version                                  | WH             |
-| `tt_eth_fw_ver`      | Ethernet firmware version                             | WH             |
-| `tt_ttflash_ver`     | tt-flash version                                      | WH             |
-| `tt_heartbeat`       | Firmware heartbeat counter (changing = alive)         | BH, WH         |
-| `tt_therm_trip_count`| ASIC shutdowns due to critical temperature (since power cycle) | BH             |
+Unless noted otherwise an attribute holds a single decimal number.
+
+#### Identity
+
+| sysfs Filename     | Description                                                      | Device Support |
+|--------------------|------------------------------------------------------------------|----------------|
+| `tt_serial`        | Board serial number (hex)                                        | BH, WH         |
+| `tt_card_type`     | Card type identifier (e.g., "p150a", "n150")                     | BH, WH         |
+| `tt_asic_id`       | ASIC identifier (hex)                                            | BH, WH         |
+| `tt_asic_location` | Position of this ASIC on a multi-ASIC board                      | BH             |
+
+#### Firmware
+
+| sysfs Filename        | Description                                                   | Device Support |
+|-----------------------|---------------------------------------------------------------|----------------|
+| `tt_fw_bundle_ver`    | Firmware bundle version                                       | BH, WH         |
+| `tt_m3app_fw_ver`     | M3 (board management) application firmware version            | BH, WH         |
+| `tt_m3bl_fw_ver`      | M3 (board management) bootloader firmware version             | BH, WH         |
+| `tt_arc_fw_ver`       | ARC firmware version                                          | BH, WH         |
+| `tt_eth_fw_ver`       | Ethernet firmware version                                     | BH, WH         |
+| `tt_gddr_fw_ver`      | GDDR training firmware version                                | BH             |
+| `tt_ttflash_ver`      | tt-flash version                                              | WH             |
+| `tt_fw_capabilities`  | Optional features the firmware supports (space-separated names) | BH           |
+| `tt_fw_active_config` | Optional features currently enabled (space-separated names)   | BH             |
+| `tt_heartbeat`        | Firmware heartbeat counter (changing = alive)                 | BH, WH         |
+
+Feature names are `kernel_nops_at_aiclk_fmin`, `gddr_therm_trip`,
+`extended_board_id`, `hdma_host_channel_1` and `device_events`. A feature this
+driver has no name for is shown as `bit<N>`.
+
+#### Clocks
+
+| sysfs Filename                    | Description                                       | Device Support |
+|-----------------------------------|---------------------------------------------------|----------------|
+| `tt_aiclk`                        | Current AI clock frequency in MHz                 | BH, WH         |
+| `tt_axiclk`                       | Current AXI clock frequency in MHz                | BH, WH         |
+| `tt_arcclk`                       | Current ARC clock frequency in MHz                | BH, WH         |
+| `tt_l2cpuclk0` ... `tt_l2cpuclk3` | Current L2CPU clock frequencies in MHz            | BH             |
+
+#### AI Clock Arbitration and Throttling
+
+Blackhole firmware picks the AI clock frequency by arbitration. Minimum
+arbiters each request a floor and the highest wins; maximum arbiters each
+impose a ceiling and the lowest wins. The ceiling takes precedence.
+
+| sysfs Filename        | Description                                                              | Device Support |
+|-----------------------|--------------------------------------------------------------------------|----------------|
+| `tt_aiclk_limit_max`  | Highest AI clock frequency the firmware will use, in MHz                 | BH             |
+| `tt_host_aiclk_limit` | AI clock ceiling requested by the host, in MHz (0 = none)                | BH             |
+| `tt_aiclk_arb_min`    | Effective floor and the arbiter that set it, as `<MHz> <arbiter>`        | BH             |
+| `tt_aiclk_arb_max`    | Effective ceiling and the arbiter that set it, as `<MHz> <arbiter>`      | BH             |
+| `tt_enabled_min_arb`  | Enabled minimum arbiters (space-separated names)                         | BH             |
+| `tt_enabled_max_arb`  | Enabled maximum arbiters (space-separated names)                         | BH             |
+| `tt_aiclk_ppm_info`   | Why the AI clock has its current target, as `<reason> [<arbiter>]`       | BH             |
+| `tt_nop_start_count`  | Times kernel NOP throttling has started since boot                       | BH             |
+| `tt_nop_on_duration`  | Time NOP throttling was active in the last telemetry interval, in ms     | BH             |
+
+Minimum arbiters are `fmin` and `busy`. Maximum arbiters are `fmax`, `tdp`,
+`fast_tdc`, `tdc`, `thm`, `board_power`, `voltage`, `gddr_thm`, `doppler_slow`,
+`doppler_critical` and `host_fmax`. An arbiter this driver has no name for is
+shown as `arb<N>`.
+
+The reasons in `tt_aiclk_ppm_info` are `min_arb` and `max_arb` (followed by the
+arbiter responsible), `fmin` (arbitration went below the minimum frequency),
+`sweep` and `forced`.
+
+#### Power and Cooling
+
+Core voltage, current, power, ASIC temperature and fan RPM, with their limits,
+are reported through the device's hwmon interface instead (try `sensors`).
+
+| sysfs Filename          | Description                                                    | Device Support |
+|-------------------------|----------------------------------------------------------------|----------------|
+| `tt_input_power`        | Board input power in W                                         | BH             |
+| `tt_board_power_limit`  | Board power limit in W                                         | BH             |
+| `tt_gddr_west_io_power` | GDDR west I/O rail power in W                                  | BH             |
+| `tt_gddr_east_io_power` | GDDR east I/O rail power in W                                  | BH             |
+| `tt_fan_speed`          | Target fan speed in percent. Reads fail with `ENODATA` if the firmware does not control a fan | BH |
+| `tt_therm_trip_count`   | ASIC shutdowns due to critical temperature (since power cycle) | BH             |
+
+#### Enabled Tiles and Chip Configuration
+
+The `tt_enabled_*` attributes list the tiles that are usable, that is not
+harvested or disabled, as a list of ranges like `0-4,6-7`. Nothing enabled
+reads as an empty line.
+
+| sysfs Filename          | Description                                                      | Device Support |
+|-------------------------|------------------------------------------------------------------|----------------|
+| `tt_enabled_tensix_col` | Enabled Tensix columns                                           | BH             |
+| `tt_enabled_eth`        | Enabled Ethernet tiles                                           | BH             |
+| `tt_enabled_gddr`       | Enabled GDDR instances                                           | BH             |
+| `tt_enabled_l2cpu`      | Enabled L2CPU clusters                                           | BH             |
+| `tt_pcie_usage`         | Mode of PCIe controllers 0 and 1: `disabled`, `endpoint` or `root_port` each | BH |
+| `tt_noc_translation`    | 1 if NOC coordinate translation is enabled, otherwise 0          | BH             |
+
+#### Ethernet
+
+Both attributes are lists of Ethernet tile numbers, in the same form as
+`tt_enabled_eth`.
+
+| sysfs Filename     | Description                                                           | Device Support |
+|--------------------|-----------------------------------------------------------------------|----------------|
+| `tt_eth_heartbeat` | Tiles whose firmware heartbeat advanced in the last telemetry interval | BH            |
+| `tt_eth_link_up`   | Tiles whose link is up                                                | BH             |
+
+#### GDDR
+
+Attributes described as a list hold GDDR instance numbers, in the same form as
+`tt_enabled_gddr`. Attributes described as per-instance hold 8 space-separated
+numbers, for instances 0 to 7 in order; a disabled instance reads 0.
+
+| sysfs Filename              | Description                                                   | Device Support |
+|-----------------------------|---------------------------------------------------------------|----------------|
+| `tt_gddr_speed`             | GDDR speed in Mbps                                            | BH             |
+| `tt_gddr_training_complete` | List of instances that completed training                     | BH             |
+| `tt_gddr_error`             | List of instances reporting a fatal error (e.g. training failure) | BH         |
+| `tt_gddr_bist_complete`     | List of instances that completed the built-in self test       | BH             |
+| `tt_gddr_bist_failed`       | List of instances that failed the built-in self test          | BH             |
+| `tt_gddr_temp_top`          | Per-instance top die temperature in degrees Celsius           | BH             |
+| `tt_gddr_temp_bottom`       | Per-instance bottom die temperature in degrees Celsius        | BH             |
+| `tt_max_gddr_temp`          | Highest GDDR die temperature in degrees Celsius               | BH             |
+| `tt_gddr_corr_rd_errs`      | Per-instance corrected read EDC error count (8 bits, wraps)   | BH             |
+| `tt_gddr_corr_wr_errs`      | Per-instance corrected write EDC error count (8 bits, wraps)  | BH             |
+| `tt_gddr_uncorr_rd_errs`    | List of instances that had an uncorrected read EDC error      | BH             |
+| `tt_gddr_uncorr_wr_errs`    | List of instances that had an uncorrected write EDC error     | BH             |
 
 ### Example Usage
 
@@ -80,6 +189,14 @@ To check for thermal events:
 
 ```bash
 cat '/sys/class/tenstorrent/tenstorrent!0/tt_therm_trip_count'
+```
+
+To see what is limiting the AI clock, and every GDDR attribute at once:
+
+```bash
+cd '/sys/class/tenstorrent/tenstorrent!0'
+cat tt_aiclk tt_aiclk_arb_max tt_aiclk_ppm_info
+grep . tt_gddr_*
 ```
 
 ---

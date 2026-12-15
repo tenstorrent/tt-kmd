@@ -32,11 +32,16 @@ u64 telem_cache_lookup(const struct tenstorrent_device *tt_dev, u16 tag_id)
 	return found ? found->address : 0;
 }
 
+static u16 tt_sysfs_attr_num_tags(const struct tenstorrent_sysfs_attr *attr)
+{
+	return attr->num_tags ? attr->num_tags : 1;
+}
+
 int tt_telemetry_probe(struct tenstorrent_device *tt_dev)
 {
 	struct telem_cache_entry *cache = NULL;
 	u16 max_tags = 0, count = 0;
-	u16 i, j;
+	u16 i, j, t;
 	int r = 0;
 
 	// Count an upper bound on wanted tags.
@@ -44,11 +49,8 @@ int tt_telemetry_probe(struct tenstorrent_device *tt_dev)
 		for (i = 0; tt_dev->hwmon_attributes[i].tag_id != 0; i++)
 			max_tags++;
 	}
-	for (i = 0; i < tt_dev->telemetry_sysfs_count; i++) {
-		max_tags++;
-		if (tt_dev->telemetry_sysfs[i].attr.show == tt_sysfs_show_u64_hex)
-			max_tags++;
-	}
+	for (i = 0; i < tt_dev->telemetry_sysfs_count; i++)
+		max_tags += tt_sysfs_attr_num_tags(&tt_dev->telemetry_sysfs[i]);
 
 	if (max_tags == 0)
 		goto replace;
@@ -69,12 +71,8 @@ int tt_telemetry_probe(struct tenstorrent_device *tt_dev)
 	for (i = 0; i < tt_dev->telemetry_sysfs_count; i++) {
 		const struct tenstorrent_sysfs_attr *attr = &tt_dev->telemetry_sysfs[i];
 
-		cache[count].tag_id = attr->tag_id;
-		cache[count].address = TELEM_ADDR_INVALID;
-		count++;
-
-		if (attr->attr.show == tt_sysfs_show_u64_hex) {
-			cache[count].tag_id = attr->tag_id + 1;
+		for (t = 0; t < tt_sysfs_attr_num_tags(attr); t++) {
+			cache[count].tag_id = attr->tag_id + t;
 			cache[count].address = TELEM_ADDR_INVALID;
 			count++;
 		}
@@ -255,6 +253,61 @@ ssize_t tt_sysfs_show_u64_hex(struct device *dev, struct device_attribute *attr,
 		return r;
 
 	return scnprintf(buf, PAGE_SIZE, "%08X%08X\n", hi, lo);
+}
+
+// Print every field of every tag, in ascending bit and tag order, as
+// space-separated decimals.
+ssize_t tt_sysfs_show_fields_dec(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tenstorrent_device *tt_dev = dev_get_drvdata(dev);
+	struct tenstorrent_sysfs_attr *data = container_of(attr, struct tenstorrent_sysfs_attr, attr);
+	u32 mask = GENMASK(data->field_width - 1, 0);
+	ssize_t len = 0;
+	u32 value;
+	u16 t, f;
+	int r;
+
+	for (t = 0; t < tt_sysfs_attr_num_tags(data); t++) {
+		r = tt_telemetry_read32(tt_dev, data->tag_id + t, &value);
+		if (r)
+			return r;
+
+		for (f = 0; f < data->field_count; f++) {
+			u32 field = (value >> (data->field_shift + f * data->field_stride)) & mask;
+
+			len += sysfs_emit_at(buf, len, "%s%u", len ? " " : "", field);
+		}
+	}
+
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+// Gather the single-bit fields of every tag into a bitmap, the first field as
+// bit 0, and print it as a list of ranges like "0-3,6".  Nothing set prints
+// an empty line.
+ssize_t tt_sysfs_show_bitlist(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tenstorrent_device *tt_dev = dev_get_drvdata(dev);
+	struct tenstorrent_sysfs_attr *data = container_of(attr, struct tenstorrent_sysfs_attr, attr);
+	DECLARE_BITMAP(bits, 64) = { 0 };
+	unsigned int n = 0;
+	u32 value;
+	u16 t, f;
+	int r;
+
+	for (t = 0; t < tt_sysfs_attr_num_tags(data); t++) {
+		r = tt_telemetry_read32(tt_dev, data->tag_id + t, &value);
+		if (r)
+			return r;
+
+		for (f = 0; f < data->field_count && n < 64; f++, n++) {
+			if (value & BIT(data->field_shift + f * data->field_stride))
+				__set_bit(n, bits);
+		}
+	}
+
+	return sysfs_emit(buf, "%*pbl\n", n, bits);
 }
 
 ssize_t tt_sysfs_show_u32_ver(struct device *dev, struct device_attribute *attr, char *buf)

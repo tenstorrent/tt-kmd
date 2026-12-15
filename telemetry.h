@@ -28,14 +28,35 @@ enum tt_telemetry_tags {
     TELEMETRY_AICLK = 14,
     TELEMETRY_AXICLK = 15,
     TELEMETRY_ARCCLK = 16,
+    TELEMETRY_L2CPUCLK0 = 17,
+    TELEMETRY_L2CPUCLK1 = 18,
+    TELEMETRY_L2CPUCLK2 = 19,
+    TELEMETRY_L2CPUCLK3 = 20,
+    TELEMETRY_ETH_LIVE_STATUS = 21,
+    TELEMETRY_GDDR_STATUS = 22,
+    TELEMETRY_GDDR_SPEED = 23,
     TELEMETRY_ETH_FW_VERSION = 24,
+    TELEMETRY_GDDR_FW_VERSION = 25,
     TELEMETRY_BM_APP_FW_VERSION = 26,
     TELEMETRY_BM_BL_FW_VERSION = 27,
     TELEMETRY_FLASH_BUNDLE_VERSION = 28,
     TELEMETRY_CM_FW_VERSION = 29,
     TELEMETRY_FAN_SPEED = 31,
     TELEMETRY_TIMER_HEARTBEAT = 32,
+    TELEMETRY_ENABLED_TENSIX_COL = 34,
+    TELEMETRY_ENABLED_ETH = 35,
+    TELEMETRY_ENABLED_GDDR = 36,
+    TELEMETRY_ENABLED_L2CPU = 37,
+    TELEMETRY_PCIE_USAGE = 38,
+    TELEMETRY_NOC_TRANSLATION = 40,
     TELEMETRY_FAN_RPM = 41,
+    TELEMETRY_GDDR_TEMP = 42,		// 4 tags, 2 GDDR instances each
+    TELEMETRY_GDDR_CORR_ERRS = 46,	// 4 tags, 2 GDDR instances each
+    TELEMETRY_GDDR_UNCORR_ERRS = 50,
+    TELEMETRY_MAX_GDDR_TEMP = 51,
+    TELEMETRY_ASIC_LOCATION = 52,
+    TELEMETRY_BOARD_POWER_LIMIT = 53,
+    TELEMETRY_INPUT_POWER = 54,
     TELEMETRY_TDC_LIMIT_MAX = 55,
     TELEMETRY_THM_LIMIT_THROTTLE = 56,
     TELEMETRY_TT_FLASH_VERSION = 58,
@@ -43,6 +64,17 @@ enum tt_telemetry_tags {
     TELEMETRY_ASIC_ID = 61,
     TELEMETRY_AICLK_LIMIT_MAX = 63,
     TELEMETRY_TDP_LIMIT_MAX = 64,
+    TELEMETRY_AICLK_ARB_MIN = 65,
+    TELEMETRY_AICLK_ARB_MAX = 66,
+    TELEMETRY_ENABLED_MIN_ARB = 67,
+    TELEMETRY_ENABLED_MAX_ARB = 68,
+    TELEMETRY_AICLK_PPM_INFO = 69,
+    TELEMETRY_HOST_AICLK_LIMIT = 70,
+    TELEMETRY_GDDR_WEST_IO_POWER = 73,
+    TELEMETRY_GDDR_EAST_IO_POWER = 74,
+    TELEMETRY_NOP_START_COUNT = 76,
+    TELEMETRY_NOP_ON_DURATION = 77,
+    TELEMETRY_FW_CAPABILITIES_0 = 78,
     TELEMETRY_FW_ACTIVE_CONFIG_0 = 79,
     TELEMETRY_EVENT_RING_ADDR = 86,
 };
@@ -53,7 +85,23 @@ enum tt_telemetry_tags {
 struct tenstorrent_sysfs_attr {
     u32 tag_id;
     struct device_attribute attr;
+
+    // Consecutive tags, starting at tag_id, that the show function reads.
+    // Zero means one.
+    u8 num_tags;
+
+    // Layout of the fields that tt_sysfs_show_fields_dec and
+    // tt_sysfs_show_bitlist extract from each tag: field_count fields of
+    // field_width bits, the first at bit field_shift and the rest every
+    // field_stride bits above it.
+    u8 field_shift;
+    u8 field_width;
+    u8 field_stride;
+    u8 field_count;
 };
+
+#define TT_SYSFS_FIELDS(shift, width, stride, count) \
+    .field_shift = (shift), .field_width = (width), .field_stride = (stride), .field_count = (count)
 
 struct tenstorrent_device;
 int tt_telemetry_read32(struct tenstorrent_device *tt_dev, u16 tag_id, u32 *value);
@@ -66,6 +114,8 @@ int telem_cache_entry_cmp(const void *a, const void *b);
 // Common sysfs show callbacks for telemetry attributes.
 ssize_t tt_sysfs_show_u32_dec(struct device *dev, struct device_attribute *attr, char *buf);
 ssize_t tt_sysfs_show_u64_hex(struct device *dev, struct device_attribute *attr, char *buf);
+ssize_t tt_sysfs_show_fields_dec(struct device *dev, struct device_attribute *attr, char *buf);
+ssize_t tt_sysfs_show_bitlist(struct device *dev, struct device_attribute *attr, char *buf);
 ssize_t tt_sysfs_show_u32_ver(struct device *dev, struct device_attribute *attr, char *buf);
 ssize_t tt_sysfs_show_card_type(struct device *dev, struct device_attribute *attr, char *buf);
 umode_t tt_sysfs_telemetry_is_visible(struct kobject *kobj, struct attribute *attr, int n);

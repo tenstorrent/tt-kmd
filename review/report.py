@@ -15,19 +15,29 @@ NAMES = {
     "mode5-uring": "LL polled, io-wq", "mode3-uring": "SAR/DAR polled, io-wq",
     "stack-c245942-uring": "stack build as posted",
 }
-data = {}   # label -> {(devs, key): row}
+data = {}   # label -> {(device set index, key): row}
+setsize = {}  # device set index -> device count
 for path in sorted(glob.glob(os.path.join(d, "*.tsv"))):
     label = os.path.basename(path)[:-4]
     if label == "preflight":
         continue
     rows = {}
+    # sweep.sh runs the same matrix once per device set, in devsets order, and
+    # a row only carries the device count. Two sets of the same size (one x8
+    # chip, one x1 chip) are told apart by position: a repeated row starts
+    # the next set.
+    si, seen = 0, set()
     for line in open(path):
         f = line.split()
         if len(f) < 18 or f[7] != "|":
             continue
         wl = f[0].split("/")[0]
         key = (wl, int(f[2]), int(f[3]), int(f[5]))
-        rows[(int(f[1]), key)] = dict(gbs=float(f[8]), sqes=float(f[10]), cpu=float(f[13]), p50=float(f[14]),
+        if key in seen:
+            si, seen = si + 1, set()
+        seen.add(key)
+        setsize[si] = int(f[1])
+        rows[(si, key)] = dict(gbs=float(f[8]), sqes=float(f[10]), cpu=float(f[13]), p50=float(f[14]),
                                       p99=float(f[15]), err=int(f[16]))
     data[label] = rows
 labels = [l for l in ORDER if l in data] + sorted(l for l in data if l not in ORDER)
@@ -36,6 +46,22 @@ pre = os.path.join(d, "preflight.tsv")
 if os.path.exists(pre):
     out += ["## Devices", "", "```", open(pre).read().rstrip(), "```", ""]
 devsets = sorted({k[0] for r in data.values() for k in r})
+# Name each set from devsets and preflight.tsv when they are there.
+link = {}
+if os.path.exists(pre):
+    for line in open(pre):
+        f = line.rstrip("\n").split("\t")
+        if len(f) > 5:
+            link[f[0]] = "%s %s GT/s" % (f[4], f[5])
+setlists = open(os.path.join(d, "devsets")).read().split() if os.path.exists(os.path.join(d, "devsets")) else []
+
+def setname(si):
+    n = setsize[si]
+    if si < len(setlists) and len(setlists[si].split(",")) == n:
+        if n == 1:
+            return "device %s (%s)" % (setlists[si], link.get(setlists[si], "link unknown"))
+        return "%d devices" % n
+    return "%d device%s" % (n, "" if n == 1 else "s")
 keys = []
 for l in labels:
     for k in data[l]:
@@ -50,7 +76,7 @@ def name(k):
 for metric, title, fmt in (("gbs", "Throughput, GB/s", "%.1f"), ("p50", "p50 request latency, µs", "%.1f"),
                            ("cpu", "Submitting thread CPU, % (ioctl: sum over threads)", "%.0f")):
     for nd in devsets:
-        out += ["## %s: %d device%s" % (title, nd, "" if nd == 1 else "s"), ""]
+        out += ["## %s: %s" % (title, setname(nd)), ""]
         out.append("| Workload | " + " | ".join(NAMES.get(l, l) for l in labels) + " |")
         out.append("|---|" + "---:|" * len(labels))
         for k in keys:

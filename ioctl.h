@@ -32,6 +32,8 @@
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
 #define TENSTORRENT_IOCTL_READ_EVENTS		_IO(TENSTORRENT_IOCTL_MAGIC, 20)
+// 21 is skipped on purpose: an unreleased import prototype used 20 and 21 with
+// a different struct.
 #define TENSTORRENT_IOCTL_IMPORT_DMABUF		_IO(TENSTORRENT_IOCTL_MAGIC, 22)
 #define TENSTORRENT_IOCTL_UNIMPORT_DMABUF	_IO(TENSTORRENT_IOCTL_MAGIC, 23)
 
@@ -496,6 +498,9 @@ struct tenstorrent_export_tlb_dmabuf {
  * bus address at which this device reaches it. The buffer must map as one bus
  * range; otherwise, and for a window this device exported itself, this returns
  * -EINVAL. It waits for the exporter to finish moving or clearing the buffer.
+ *
+ * This device's writes to the buffer are posted: a read through the exporter
+ * can return before an earlier write has landed.
  *
  * The import holds a reference on the dma-buf, so the buffer stays allocated
  * until the import is removed with UNIMPORT_DMABUF or this fd is closed,

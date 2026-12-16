@@ -1,0 +1,50 @@
+[439673.556730] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.556733] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.566388] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.575748] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.575752] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.585404] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.594761] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.594764] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439674.473193] tenstorrent 0000:05:00.0: FW log forwarding enabled
+[439674.473346] tenstorrent 0000:05:00.0: DMA available, completions on vector 1
+[439682.166247] tenstorrent 0000:06:00.0: SMC: [00:00:09.734,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.366986] tenstorrent 0000:08:00.0: SMC: [00:00:18.477,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376479] tenstorrent 0000:42:00.0: SMC: [00:00:18.530,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376492] tenstorrent 0000:41:00.0: SMC: [00:00:18.504,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376497] tenstorrent 0000:44:00.0: SMC: [00:00:18.581,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376499] tenstorrent 0000:03:00.0: SMC: [00:00:18.348,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376504] tenstorrent 0000:07:00.0: SMC: [00:00:18.452,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376522] tenstorrent 0000:01:00.0: SMC: [00:00:18.296,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376548] tenstorrent 0000:02:00.0: SMC: [00:00:18.322,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376844] tenstorrent 0000:45:00.0: SMC: [00:00:18.607,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376856] tenstorrent 0000:43:00.0: SMC: [00:00:18.555,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.376923] tenstorrent 0000:04:00.0: SMC: [00:00:18.374,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439690.473951] tenstorrent 0000:05:00.0: SMC: [00:00:18.400,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.166789] tenstorrent 0000:46:00.0: SMC: [00:00:18.633,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.166817] tenstorrent 0000:c6:00.0: SMC: [00:00:18.839,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.167708] tenstorrent 0000:86:00.0: SMC: [00:00:19.049,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.366699] tenstorrent 0000:48:00.0: SMC: [00:00:18.685,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.367408] tenstorrent 0000:84:00.0: SMC: [00:00:18.997,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.367453] tenstorrent 0000:83:00.0: SMC: [00:00:18.971,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376257] tenstorrent 0000:82:00.0: SMC: [00:00:18.945,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376438] tenstorrent 0000:47:00.0: SMC: [00:00:18.659,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376444] tenstorrent 0000:c7:00.0: SMC: [00:00:18.865,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376512] tenstorrent 0000:c4:00.0: SMC: [00:00:18.788,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376533] tenstorrent 0000:c5:00.0: SMC: [00:00:18.814,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376565] tenstorrent 0000:c3:00.0: SMC: [00:00:18.762,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376606] tenstorrent 0000:c2:00.0: SMC: [00:00:18.736,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376623] tenstorrent 0000:c1:00.0: SMC: [00:00:18.711,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376950] tenstorrent 0000:81:00.0: SMC: [00:00:18.918,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.376969] tenstorrent 0000:c8:00.0: SMC: [00:00:18.891,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.392411] tenstorrent 0000:87:00.0: SMC: [00:00:19.075,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.492055] tenstorrent 0000:88:00.0: SMC: [00:00:19.102,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439691.574375] tenstorrent 0000:85:00.0: SMC: [00:00:19.022,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439836.042099] tenstorrent 0000:05:00.0: SMC: [00:02:44.277,000] <err> i2c_target: SMBUS: command 0x0b not implemented
+[440328.767542] tenstorrent 0000:05:00.0: FW log: sequence gap (expected 21, got 22)
+[440328.767560] tenstorrent 0000:05:00.0: SMC: [00:10:56.977,000] <err> i2c_target: SMBUS: command 0x0a not implemented
+[440337.167224] tenstorrent 0000:06:00.0: SMC: [00:11:05.377,000] <err> i2c_target: SMBUS: command 0x14 not implemented
+[441170.611011] tenstorrent 0000:05:00.0: FW log: sequence gap (expected 23, got 25)
+[441170.611022] tenstorrent 0000:05:00.0: SMC: [00:24:58.777,000] <err> i2c_target: SMBUS: command 0x18 not implemented
+[441236.714371] tenstorrent 0000:05:00.0: FW log: sequence gap (expected 26, got 28)
+[441236.714379] tenstorrent 0000:05:00.0: SMC: [00:26:04.877,000] <err> i2c_target: SMBUS: command 0x0c not implemented

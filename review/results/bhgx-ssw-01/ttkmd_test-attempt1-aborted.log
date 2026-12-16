@@ -1,0 +1,3 @@
+terminate called after throwing an instance of 'test_failure'
+  what():  AER is disabled.
+/bin/bash: line 1: 2511184 Aborted                 sudo ./ttkmd_test

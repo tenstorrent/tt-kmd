@@ -1,0 +1,20 @@
+Downloading pydantic-core (2.2MiB)
+Downloading virtualenv (2.9MiB)
+Downloading tt-umd (2.7MiB)
+ Downloaded pydantic-core
+ Downloaded virtualenv
+ Downloaded tt-umd
+Installed 42 packages in 32ms
+ Resetting WH Galaxy trays with reset command... 
+ Issuing RESET_PCIE_LINK on 32 devices before IPMI reset... 
+ Warning: Secondary bus reset not completed for device /dev/tenstorrent/7. Continuing... 
+ Issuing USER_RESET on 32 devices before IPMI reset... 
+Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF
+WARNING! This Galaxy is on BMC < v0.05.22, so reset without PCIe retimer (op_mode 0x3) is not supported. Upgrade BMC firmware to v0.05.22 or later to enable it.
+Falling back to legacy retimer reset (op_mode 0x0)...
+Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x0 0xF
+Waiting for 30 seconds: 0Waiting for 30 seconds: 1Waiting for 30 seconds: 2Waiting for 30 seconds: 3Waiting for 30 seconds: 4Waiting for 30 seconds: 5Waiting for 30 seconds: 6Waiting for 30 seconds: 7Waiting for 30 seconds: 8Waiting for 30 seconds: 9Waiting for 30 seconds: 10Waiting for 30 seconds: 11Waiting for 30 seconds: 12Waiting for 30 seconds: 13Waiting for 30 seconds: 14Waiting for 30 seconds: 15Waiting for 30 seconds: 16Waiting for 30 seconds: 17Waiting for 30 seconds: 18Waiting for 30 seconds: 19Waiting for 30 seconds: 20Waiting for 30 seconds: 21Waiting for 30 seconds: 22Waiting for 30 seconds: 23Waiting for 30 seconds: 24Waiting for 30 seconds: 25Waiting for 30 seconds: 26Waiting for 30 seconds: 27Waiting for 30 seconds: 28Waiting for 30 seconds: 29Waiting for 30 seconds: 30All 32 chips found in "/dev/tenstorrent"
+
+ Issuing POST_RESET on 32 devices after IPMI reset... 
+ Re-initializing boards after reset.... 
+ Re-initialized 32 boards after reset. Exiting... 

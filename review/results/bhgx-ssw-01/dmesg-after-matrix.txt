@@ -1,0 +1,50 @@
+[437789.689857] tenstorrent 0000:c7:00.0: FW log forwarding enabled
+[437789.690019] tenstorrent 0000:c7:00.0: DMA available, completions on vector 1
+[437800.837615] tenstorrent 0000:c7:00.0: DMA available, completions on vector 1
+[437801.754389] tenstorrent 0000:c8:00.0: pin_user_pages_longterm failed: -14
+[437801.755245] tenstorrent 0000:c8:00.0: could only pin 1 of 2 pages
+[437802.349488] tenstorrent 0000:c8:00.0: FW log forwarding enabled
+[437802.349658] tenstorrent 0000:c8:00.0: DMA available, completions on vector 1
+[437802.351413] tenstorrent 0000:c8:00.0: FW log forwarding enabled
+[437802.351576] tenstorrent 0000:c8:00.0: DMA available, completions on vector 1
+[437813.517367] tenstorrent 0000:c8:00.0: DMA available, completions on vector 1
+[437814.431984] tenstorrent 0000:81:00.0: pin_user_pages_longterm failed: -14
+[437814.432898] tenstorrent 0000:81:00.0: could only pin 1 of 2 pages
+[437815.028929] tenstorrent 0000:81:00.0: FW log forwarding enabled
+[437815.029116] tenstorrent 0000:81:00.0: DMA available, completions on vector 1
+[437815.031110] tenstorrent 0000:81:00.0: FW log forwarding enabled
+[437815.031276] tenstorrent 0000:81:00.0: DMA available, completions on vector 1
+[437826.189368] tenstorrent 0000:81:00.0: DMA available, completions on vector 1
+[437827.111400] tenstorrent 0000:82:00.0: pin_user_pages_longterm failed: -14
+[437827.112518] tenstorrent 0000:82:00.0: could only pin 1 of 2 pages
+[437827.704423] tenstorrent 0000:82:00.0: FW log forwarding enabled
+[437827.704558] tenstorrent 0000:82:00.0: DMA available, completions on vector 1
+[437827.706662] tenstorrent 0000:82:00.0: FW log forwarding enabled
+[437827.706794] tenstorrent 0000:82:00.0: DMA available, completions on vector 1
+[437838.861196] tenstorrent 0000:82:00.0: DMA available, completions on vector 1
+[437839.779667] tenstorrent 0000:83:00.0: pin_user_pages_longterm failed: -14
+[437839.780527] tenstorrent 0000:83:00.0: could only pin 1 of 2 pages
+[437840.376548] tenstorrent 0000:83:00.0: FW log forwarding enabled
+[437840.376717] tenstorrent 0000:83:00.0: DMA available, completions on vector 1
+[437840.378699] tenstorrent 0000:83:00.0: FW log forwarding enabled
+[437840.378874] tenstorrent 0000:83:00.0: DMA available, completions on vector 1
+[437851.549119] tenstorrent 0000:83:00.0: DMA available, completions on vector 1
+[437852.463515] tenstorrent 0000:84:00.0: pin_user_pages_longterm failed: -14
+[437852.464515] tenstorrent 0000:84:00.0: could only pin 1 of 2 pages
+[437853.059532] tenstorrent 0000:84:00.0: FW log forwarding enabled
+[437853.059992] tenstorrent 0000:84:00.0: DMA available, completions on vector 1
+[437853.062740] tenstorrent 0000:84:00.0: FW log forwarding enabled
+[437853.063172] tenstorrent 0000:84:00.0: DMA available, completions on vector 1
+[437863.436652] tenstorrent 0000:84:00.0: DMA timed out (channel status 0x1)
+[437867.532615] tenstorrent 0000:84:00.0: DMA timed out (channel status 0x1)
+[437871.628571] tenstorrent 0000:84:00.0: DMA timed out (channel status 0x1)
+[437875.724547] tenstorrent 0000:84:00.0: DMA timed out (channel status 0x1)
+[437913.414185] tenstorrent 0000:84:00.0: Found a Tenstorrent Blackhole device
+[437913.415481] tenstorrent 0000:84:00.0: FW log forwarding enabled
+[437913.415890] tenstorrent 0000:84:00.0: DMA available, completions on vector 1
+[438585.898961] tenstorrent 0000:05:00.0: SMC: [00:30:00.377,000] <err> i2c_target: SMBUS: command 0x0f not implemented
+[438807.606402] tenstorrent 0000:46:00.0: SMC: [00:33:42.077,000] <err> i2c_target: SMBUS: command 0x2c not implemented
+[438864.713358] tenstorrent 0000:05:00.0: FW log: sequence gap (expected 41, got 43)
+[438864.713366] tenstorrent 0000:05:00.0: SMC: [00:34:39.177,000] <err> i2c_target: SMBUS: command 0x09 not implemented
+[439028.717374] tenstorrent 0000:46:00.0: FW log: sequence gap (expected 36, got 37)
+[439028.717384] tenstorrent 0000:46:00.0: SMC: [00:37:23.177,000] <err> i2c_target: SMBUS: command 0x17 not implemented

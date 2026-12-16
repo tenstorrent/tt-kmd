@@ -144,6 +144,7 @@ MODULE_PARM_DESC(dma_mode, "Review experiment: 0 linked list, 1 register+IRQ, 2 
 struct bh_dma_request {
 	struct list_head node;		// In bh_dma.queue
 	struct io_uring_cmd *cmd;
+	struct completion *done;	// REVIEW: blocking ioctl waiter, instead of a CQE
 	struct chardev_private *priv;	// Submitter; io_uring holds its file until the CQE
 	int result;			// CQE res, set when the request ends
 	u64 bytes;
@@ -418,6 +419,11 @@ TT_URING_CMD_TASK_WORK(dma_complete_task_work, dma_complete_cmd)
 static void dma_post_cqe(struct bh_dma_request *req, int result)
 {
 	req->result = result;
+	// The waiter frees req as soon as it wakes: don't touch it after.
+	if (req->done) {
+		complete(req->done);
+		return;
+	}
 	io_uring_cmd_complete_in_task(req->cmd, dma_complete_task_work);
 }
 
@@ -853,21 +859,64 @@ err_free_req:
 	return ERR_PTR(ret);
 }
 
-// REVIEW EXPERIMENT: the same request as a plain blocking ioctl. Always
-// polled, whatever dma_mode says.
+// Put a prepared request on the queue and start the engine if idle. On
+// failure the request is still the caller's, and no longer counted in flight.
+static int dma_enqueue(struct blackhole_device *bh, struct bh_dma_request *req)
+{
+	struct bh_dma *dma = &bh->dma;
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&dma->lock, flags);
+
+	if (!dma->enabled)
+		ret = -EOPNOTSUPP;
+	else if (dma->nqueued >= TENSTORRENT_DMA_MAX_QUEUED)
+		ret = -EBUSY;
+
+	if (ret) {
+		spin_unlock_irqrestore(&dma->lock, flags);
+		atomic_dec(&req->priv->dma_inflight);
+		return ret;
+	}
+
+	list_add_tail(&req->node, &dma->queue);
+	dma->nqueued++;
+	dma_start_locked(bh);
+	spin_unlock_irqrestore(&dma->lock, flags);
+	return 0;
+}
+
+// REVIEW EXPERIMENT: the same request as a plain blocking ioctl. In modes 0
+// and 1 it goes through the interrupt-driven queue and sleeps until the MSI
+// (or timeout, reset or removal) ends it; in modes 2 and up it polls.
 int bh_dma_write_sync(struct chardev_private *priv, const struct tenstorrent_dma_write *args)
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(priv->device);
 	struct bh_dma_request *req;
-	unsigned int saved = READ_ONCE(bh_dma_mode);
+	DECLARE_COMPLETION_ONSTACK(done);
 	int ret;
-
-	if (saved < 2)
-		return -EOPNOTSUPP;
 
 	req = dma_prepare(priv, args);
 	if (IS_ERR(req))
 		return PTR_ERR(req);
+
+	if (req->mode < 2) {
+		req->done = &done;
+		ret = dma_enqueue(bh, req);
+		if (ret) {
+			kvfree(req);
+			return ret;
+		}
+		// Uninterruptible: the engine may be reading the sources, and the
+		// timeout work ends every request in bounded time. Whoever ended
+		// it has already dropped dma_inflight (unless the channel is stuck,
+		// where it must stay counted).
+		wait_for_completion(&done);
+		ret = req->result;
+		kvfree(req);
+		return ret;
+	}
 
 	ret = dma_run_polled(bh, req);
 	atomic_dec(&priv->dma_inflight);
@@ -883,7 +932,6 @@ int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 	struct blackhole_device *bh = tt_dev_to_bh_dev(priv->device);
 	struct bh_dma *dma = &bh->dma;
 	struct bh_dma_request *req;
-	unsigned long flags;
 	int ret;
 
 	BUILD_BUG_ON(sizeof(req) > sizeof(cmd->pdu));
@@ -907,32 +955,13 @@ int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 	req->cmd = cmd;
 	*(struct bh_dma_request **)cmd->pdu = req;
 
-	spin_lock_irqsave(&dma->lock, flags);
-
-	if (!dma->enabled) {
-		spin_unlock_irqrestore(&dma->lock, flags);
-		atomic_dec(&priv->dma_inflight);
-		ret = -EOPNOTSUPP;
-		goto err_free_req;
+	ret = dma_enqueue(bh, req);
+	if (ret) {
+		kvfree(req);
+		return ret;
 	}
-
-	if (dma->nqueued >= TENSTORRENT_DMA_MAX_QUEUED) {
-		spin_unlock_irqrestore(&dma->lock, flags);
-		atomic_dec(&priv->dma_inflight);
-		ret = -EBUSY;
-		goto err_free_req;
-	}
-
-	list_add_tail(&req->node, &dma->queue);
-	dma->nqueued++;
-	dma_start_locked(bh);
-	spin_unlock_irqrestore(&dma->lock, flags);
 
 	return -EIOCBQUEUED;
-
-err_free_req:
-	kvfree(req);
-	return ret;
 }
 
 #else // !TT_HAVE_URING_CMD

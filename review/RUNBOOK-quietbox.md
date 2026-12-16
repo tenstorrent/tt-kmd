@@ -440,10 +440,48 @@ loaded runs with 0 errors, 120 verified runs with 0 mismatches over
 569,269,745 checks. No kernel messages during the soak
 (`results/quietbox/soak-20261216-164050.log`).
 
+### 16. Blocking ioctl that sleeps on the MSI
+
+The review build's `TENSTORRENT_IOCTL_DMA_WRITE` now also works in
+`dma_mode` 0 and 1: it queues the request on the same per-chip FIFO as
+io_uring and sleeps on a `struct completion`. The interrupt handler, the
+timeout work, reset or removal end it in place of posting a CQE. Modes 2
+and up still poll.
+
+```sh
+sudo insmod tenstorrent.ko dma_mode=0
+for w in seq kv l1 scatter mix; do sudo ./dmabench -Q -I -d 0,1,2,3 -w $w -s 19584 -r 4 -n 32 -t 2 -v; done
+sudo LOGDIR=../../logs sh sweep.sh mode0-ioctl -I
+# N blocking processes per card:
+for d in 0 1 2 3; do for i in 1 2; do sudo ./dmabench -Q -I -d $d -w kv -s 19584 -r 4 -n 32 -t 3 & done; done; wait
+```
+
+All workloads verify. With one thread per card (`results/quietbox/mode0-ioctl.tsv`)
+it is 20-40% behind io_uring on small and medium shapes, because only one
+request is in flight per thread and the engine idles while the thread
+wakes and resubmits. It is level from 256 KiB up. A single 4 KiB write takes
+10.8 µs (io_uring 14.9, polled 4.8).
+
+Two blocking processes per card close the gap. Three or four add nothing.
+
+| Card 0 | 1 proc | 2 procs | 4 procs | io_uring |
+|---|---|---|---|---|
+| kv 19584x32 | 15.3 GB/s | 22.2 | 22.5 | 24.0 |
+| seq 4 KiB x64 | 8.7 | 15.5 | 15.3 | 16.1 |
+
+| 4 cards | io_uring, 1 thread | ioctl on MSI, 2 procs/card | polled ioctl, 1 thread/card |
+|---|---|---|---|
+| kv 19584x32 | 88.8 GB/s, 88% CPU | 94.7 GB/s, 137% | 97.3 GB/s, 400% |
+| seq 4 KiB x64 | 41.8, 100% | 64.1, 292% | 63.9, 400% |
+| seq 1 MiB x64 | 144.6, 7% | 145.0, 13% | 145.4, 400% |
+| scatter 64 KiB x64 | 56.5, 94% | 59.8, 214% | 68.5, 400% |
+
+CPU is process time only; hard-IRQ time (section 14) comes on top for both
+MSI columns. Every cell is one 3 s run.
+
 ## Not done yet
 
 - Bad `x`/`y`/`noc` values and PCIe-tile destinations (expected to hang a
   chip; needs a reboot each time).
 - A real platform suspend (S3 or s2idle without `pm_test`).
-- A blocking ioctl that sleeps on the MSI instead of polling.
 - Anything on x1 links.

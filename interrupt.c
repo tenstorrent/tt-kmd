@@ -10,6 +10,11 @@
 #include "device.h"
 #include "enumerate.h"
 
+// REVIEW EXPERIMENT: cap the MSI vector count to test the single-vector path.
+static uint msi_vectors_cap;
+module_param(msi_vectors_cap, uint, 0444);
+MODULE_PARM_DESC(msi_vectors_cap, "REVIEW: cap on MSI vectors (0 = no cap)");
+
 static irqreturn_t irq_handler(int irq, void *device)
 {
 	struct tenstorrent_device *tt_dev = device;
@@ -58,6 +63,9 @@ static bool enable_interrupts(struct tenstorrent_device *tt_dev, unsigned int ma
 bool tenstorrent_enable_interrupts(struct tenstorrent_device *tt_dev)
 {
 	unsigned int max_vectors = max(tt_dev->dev_class->max_msi_vectors, 1u);
+
+	if (msi_vectors_cap)
+		max_vectors = min(max_vectors, msi_vectors_cap);
 
 	// Only multi-message MSI guarantees the consecutive IRQs the handler
 	// relies on. If it fails, fall back to one vector of any type, so a

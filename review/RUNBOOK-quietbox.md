@@ -299,13 +299,90 @@ Do not use the sysfs `reset` file (`/sys/bus/pci/devices/<bdf>/reset`, method
 The box was rebooted afterwards and is on the DKMS 2.12.1-pre driver with
 firmware 19.17.99.0. Reload a test build with `rmmod`/`insmod` as in step 3.
 
+### 11. Single MSI vector (completions share vector 0 with firmware)
+
+The review build has a review-only parameter `msi_vectors_cap` (in
+`interrupt.c`) that caps the vectors the driver asks for.
+
+```sh
+cd ~/dma-review/sardar && sudo rmmod tenstorrent
+sudo insmod tenstorrent.ko msi_vectors_cap=1 dma_mode=0
+dmesg | tail      # "DMA available, completions on vector 0" x4
+grep tenstorrent /proc/interrupts     # one 0-edge IRQ per card
+cd review
+for w in seq kv l1 scatter mix; do
+  sudo ./dmabench -Q -d 0,1,2,3 -w $w -s 19584 -r 4 -n 32 -t 2 -v
+done
+sudo LOGDIR=../../logs sh sweep.sh mode0-1vec-uring
+```
+
+Result: every workload verifies (0 mismatches over about 5.3M checks).
+Throughput and latency match two vectors within run-to-run noise
+(`results/quietbox/mode0-1vec-uring.tsv` vs `mode0-uring.tsv`; every cell
+is one 3 s run). The shared path costs one extra `INT_STAT` read for each
+firmware interrupt.
+
+### 12. Firmware without the DMA capability
+
+v19.17.2 (released 2026-12-15) does not contain tt-system-firmware#1635
+(`compare 00d491b2...v19.17.2`: diverged), so the current release is the
+"old firmware" case.
+
+```sh
+# workstation
+gh release download -R tenstorrent/tt-system-firmware v19.17.2 -p fw_pack-19.17.2.fwbundle
+sha256sum fw_pack-19.17.2.fwbundle
+# 6da7908d5b9f11597710f6308b16549eabd54af5b0a3a63719f4f16b4c0c2fa6
+scp fw_pack-19.17.2.fwbundle joel@tt-quietbox.local:dma-review/fw/
+
+# machine under test, stack as posted loaded
+sudo rmmod tenstorrent; sudo insmod stack/tenstorrent.ko
+uvx tt-flash@latest --no-color --no-tty flash --force fw/fw_pack-19.17.2.fwbundle
+```
+
+Without `--force` tt-flash skips every card ("ROM does not need to be
+updated", since 19.17.99 > 19.17.2). `--force` is enough for this minor
+downgrade.
+
+Results with the stack as posted on 19.17.2:
+
+- The tt-flash reset drops each link: DPC containment (`SDES`), then
+  `tenstorrent ...: AER: can't recover (no error_detected callback)`,
+  then `AER: device recovery failed` on the root ports. The devices come
+  back and the driver re-initialises. This happens on main as well; the
+  driver has no AER handlers. Not caused by the stack.
+- Telemetry tag 79 reads 0. The stack prints nothing about DMA (no
+  "unavailable" line) and `DMA_WRITE` fails with `EOPNOTSUPP`. Clean.
+- **The nine DMA windows stay reserved.** `bh_dma_init()` sets their bits
+  before the capability check. User space can allocate 192 2M windows
+  (ids 0..191) against 201 (ids 0..200) with the installed 2.12.1-pre
+  driver. 4G windows are unaffected (8 in both cases). Measured with
+  `review/tlbcount.c`:
+
+  ```sh
+  cc -O2 -o tlbcount tlbcount.c -I.. && ./tlbcount /dev/tenstorrent/0
+  ```
+
+- After the reset with the module still bound, lspci shows
+  `MSI: Enable+ Count=2/1`: the driver keeps the two vectors it allocated
+  under the new firmware while the device now advertises one. More vectors
+  enabled than advertised is outside the PCI spec. It was harmless here
+  because DMA was off. A fresh module load gives `Count=1/1`.
+
+Flashing back to 19.17.99 with the stack still bound: DMA comes back on
+**vector 0** (`Count=1/2`, the single-vector path from step 11) and verifies.
+Reloading the module restores vector 1.
+
+```sh
+uvx tt-flash@latest --no-color --no-tty flash fw/fw_pack-19.17.99.fwbundle   # no --force needed
+```
+
 ## Not done yet
 
-- User space touching the DMA windows (TLB registers) and HDMA channel 1
-  registers while the driver uses them.
 - Bad `x`/`y`/`noc` values and PCIe-tile destinations (expected to hang a
   chip; needs a reboot each time).
 - Suspend/resume, unbind/rebind and hot removal under load.
-- Linked list polled from an io-wq worker (one submitting thread, no MSI).
+- Long verified soak.
 - Interrupt-handler CPU and latency in mode 0.
+- A blocking ioctl that sleeps on the MSI instead of polling.
 - Anything on x1 links.

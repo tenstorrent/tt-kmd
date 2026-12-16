@@ -528,7 +528,10 @@ void VerifyKmdRingOverflow(const std::string &path, int fd)
         THROW_TEST_FAILURE("FROM_OLDEST did not continue from where it stopped");
 }
 
-bool reset_ioctl(int fd, uint32_t flags)
+} // namespace
+
+// ResetDevice() is shared with import_dmabuf.cpp.
+static bool reset_ioctl(int fd, uint32_t flags)
 {
     tenstorrent_reset_device r{};
     r.in.output_size_bytes = sizeof(r.out);
@@ -539,7 +542,7 @@ bool reset_ioctl(int fd, uint32_t flags)
 
 // The device node of the device at bdf, or "" if there is none yet.  Found
 // through sysfs as tools/reset.c does, since hotplug may renumber it.
-std::string device_path_at(const std::string &bdf)
+static std::string device_path_at(const std::string &bdf)
 {
     std::string path;
     DIR *dir = opendir(("/sys/bus/pci/devices/" + bdf + "/tenstorrent").c_str());
@@ -602,6 +605,9 @@ std::string ResetDevice(const EnumeratedDevice &dev, int fd)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
+
+namespace
+{
 
 void VerifyReset(const EnumeratedDevice &dev)
 {

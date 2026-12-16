@@ -377,12 +377,73 @@ Reloading the module restores vector 1.
 uvx tt-flash@latest --no-color --no-tty flash fw/fw_pack-19.17.99.fwbundle   # no --force needed
 ```
 
+### 13. Unbind, hot removal and suspend under load (stack as posted)
+
+All with `stack/tenstorrent.ko` loaded and `dmabench -w mix -s 19584 -r 4
+-n 64 -q 32` running.
+
+| Test | How | Result |
+|---|---|---|
+| Unbind under load, 10 rounds, cards 0-3 in turn | `echo $BDF > /sys/bus/pci/drivers/tenstorrent/unbind` 0.1-0.9 s into the run, then `bind` | Unbind returns in about 20 ms. In-flight and later submits fail with `ENODEV`; the process keeps its fd and exits normally. No kernel messages. Verify after each rebind: 0 mismatches. |
+| Hot removal under load, card 3 | `echo 1 > /sys/bus/pci/devices/$BDF/remove`, then `echo 1 > /sys/bus/pci/rescan` | Same as unbind. Card returns with DMA on vector 1 and verifies. |
+| Suspend/resume under load, all four cards | `echo devices > /sys/power/pm_test; echo mem > /sys/power/state` (box uses s2idle), run detached with `systemd-run` | Driver suspend and resume callbacks run with DMA in flight. 0 errors in the four loaded runs; DMA back on vector 1; 0 mismatches after. `pm_test=devices` skips the platform power-down, so a real s2idle/S3 cycle is not covered. |
+
+### 14. Interrupt cost of the posted stack
+
+`CONFIG_IRQ_TIME_ACCOUNTING` is off on this kernel, so `/proc/stat` charges
+hard-IRQ time to whatever task it interrupted. Use the ftrace function
+profiler instead:
+
+```sh
+T=/sys/kernel/tracing
+echo "irq_handler:mod:tenstorrent bh_dma_interrupt:mod:tenstorrent dma_start_locked:mod:tenstorrent" > $T/set_ftrace_filter
+echo 1 > $T/function_profile_enabled
+dmabench -Q -d 0,1,2,3 <shape> -t 3
+echo 0 > $T/function_profile_enabled
+cat $T/trace_stat/function*
+```
+
+Four cards, 3 s each. Times include the profiler's own overhead.
+
+| Shape | GB/s | IRQs/s (all cards) | Avg `irq_handler` | Hard-IRQ CPU (all cards) |
+|---|---|---|---|---|
+| seq 4 KiB x64 | 43.0 | 164,000 | 3.9 µs | 0.64 CPUs |
+| kv 19584 x32 | 87.7 | 144,000 | 8.9 µs | 1.27 CPUs |
+| seq 1 MiB x64 | 144.6 | 8,600 | 10.0 µs | 0.09 CPUs |
+
+- One interrupt per SQE, as designed.
+- Each card's vector-1 IRQ lands on one CPU (6, 8, 11, 13 here). With kv,
+  each of those CPUs spends about 32% of its time in hard-IRQ context.
+- Most of the handler is starting the next chain from the interrupt:
+  reprogramming up to eight 2M windows, a read-back to flush them, copying
+  the list, about ten engine register writes. `dma_start_locked` is called
+  twice per interrupt (once from submit, where it usually returns at once);
+  the real starts cost about 3 µs with one region and 7 µs with eight.
+- This revises the earlier conclusion (section 9, `report.md`). The stack's "low CPU" for one thread driving four
+  cards does not count hard-IRQ time. For kv 19584 x32 it is about 1 CPU of
+  submitter plus 1.3 CPUs of interrupt, against 4 CPUs for the polled ioctl
+  at similar throughput.
+
+### 15. Soak
+
+`~/dma-review/soak.sh MINUTES` (on the machine under test) alternates a
+20 s loaded run on each card (one process per card, q32, random workload,
+size and descriptor count) with a 10 s verified run on all four, and logs
+to `~/dma-review/logs/soak-*.log`. Run detached:
+
+```sh
+sudo systemd-run --unit=dmasoak-$(date +%s) ~/dma-review/soak.sh 60
+```
+
+Result, stack as posted, 2026-12-16 16:40-17:41 UTC: 120 rounds, 480
+loaded runs with 0 errors, 120 verified runs with 0 mismatches over
+569,269,745 checks. No kernel messages during the soak
+(`results/quietbox/soak-20261216-164050.log`).
+
 ## Not done yet
 
 - Bad `x`/`y`/`noc` values and PCIe-tile destinations (expected to hang a
   chip; needs a reboot each time).
-- Suspend/resume, unbind/rebind and hot removal under load.
-- Long verified soak.
-- Interrupt-handler CPU and latency in mode 0.
+- A real platform suspend (S3 or s2idle without `pm_test`).
 - A blocking ioctl that sleeps on the MSI instead of polling.
 - Anything on x1 links.

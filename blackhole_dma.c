@@ -20,7 +20,10 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
 #include <linux/msi.h>
+#include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
 #include <linux/sizes.h>
@@ -64,6 +67,11 @@ static_assert(BH_DMA_LIST_SIZE <= TENSTORRENT_DMA_WINDOW_SIZE);
 #define HDMA_LLP_LOW		0x10
 #define HDMA_LLP_HIGH		0x14
 #define HDMA_CYCLE_SYNC		0x18
+#define HDMA_XFERSIZE		0x1C
+#define HDMA_SAR_LOW		0x20
+#define HDMA_SAR_HIGH		0x24
+#define HDMA_DAR_LOW		0x28
+#define HDMA_DAR_HIGH		0x2C
 #define HDMA_CONTROL1		0x34
 #define HDMA_CH_STAT		0x80
 #define HDMA_INT_STAT		0x84
@@ -95,6 +103,22 @@ static_assert(BH_DMA_LIST_SIZE <= TENSTORRENT_DMA_WINDOW_SIZE);
 #define HDMA_INT_SETUP_LAIE	BIT(6)
 #define HDMA_INT_SETUP_VALUE	(HDMA_INT_SETUP_MASK_LOCAL | HDMA_INT_SETUP_RSIE | HDMA_INT_SETUP_LSIE | \
 				 HDMA_INT_SETUP_RAIE | HDMA_INT_SETUP_LAIE)
+// Polled: status latches, but the engine sends no MSI.
+#define HDMA_INT_SETUP_POLLED	(HDMA_INT_SETUP_MASK_LOCAL | HDMA_INT_SETUP_LSIE | HDMA_INT_SETUP_LAIE)
+
+// REVIEW EXPERIMENT: how the engine is driven.
+//   0  linked list, one chain per request, stop MSI per chain (the stack as posted)
+//   1  SAR/DAR/size registers, one transfer per descriptor, stop MSI per descriptor
+//   2  SAR/DAR/size registers, polled in the submitter's context, one data window
+//   3  as 2, but an io_uring submission is punted to an io-wq worker first
+//   4  linked list, one chain per request, polled in the submitter's context
+//   5  as 4, but an io_uring submission is punted to an io-wq worker first
+unsigned int bh_dma_mode;
+module_param_named(dma_mode, bh_dma_mode, uint, 0644);
+MODULE_PARM_DESC(dma_mode, "Review experiment: 0 linked list, 1 register+IRQ, 2 register polled, 3 polled in io-wq, 4 linked list polled, 5 linked list polled in io-wq");
+
+// How long a polled transfer may take before the channel is reset.
+#define DMA_POLL_TIMEOUT_MS	1000
 
 // Read channel 0's PF_DEPTH, which firmware sets, is the prefetch depth of
 // every read channel: channel i owns PF_DEPTH + 1 of the engine's 16 prefetch
@@ -125,6 +149,8 @@ struct bh_dma_request {
 	u64 bytes;
 	u32 count;
 	u32 nregions;
+	u32 mode;			// bh_dma_mode when the request was built
+	u32 next;			// Mode 1: descriptor the engine runs next
 	struct tenstorrent_noc_tlb_config region[TENSTORRENT_DMA_WINDOWS];
 	struct bh_hdma_lli lli[];	// One data element per descriptor
 };
@@ -142,6 +168,7 @@ void bh_dma_init(struct blackhole_device *bh, unsigned int first_tlb)
 	unsigned int i;
 
 	spin_lock_init(&dma->lock);
+	mutex_init(&dma->poll_mutex);
 	INIT_LIST_HEAD(&dma->queue);
 #if TT_HAVE_URING_CMD
 	INIT_DELAYED_WORK(&dma->timeout_work, dma_timeout_work);
@@ -294,6 +321,17 @@ void bh_dma_enable(struct blackhole_device *bh)
 	dev_info(dev, "DMA available, completions on vector %u\n", dma->vector);
 }
 
+// Mode 1: run one descriptor as a register-mode transfer.
+static void dma_start_reg_xfer(struct blackhole_device *bh, const struct bh_hdma_lli *e)
+{
+	hdma_write(bh, HDMA_XFERSIZE, le32_to_cpu(e->size));
+	hdma_write(bh, HDMA_SAR_LOW, lower_32_bits(le64_to_cpu(e->sar)));
+	hdma_write(bh, HDMA_SAR_HIGH, upper_32_bits(le64_to_cpu(e->sar)));
+	hdma_write(bh, HDMA_DAR_LOW, lower_32_bits(le64_to_cpu(e->dar)));
+	hdma_write(bh, HDMA_DAR_HIGH, upper_32_bits(le64_to_cpu(e->dar)));
+	hdma_write(bh, HDMA_DOORBELL, HDMA_DOORBELL_START);
+}
+
 // Program the engine for the request at the head of the queue and start it.
 static void dma_start_locked(struct blackhole_device *bh)
 {
@@ -322,11 +360,13 @@ static void dma_start_locked(struct blackhole_device *bh)
 	// configuration has landed before it can start.
 	ioread32(bh->tlb_regs);
 
-	memcpy(list, req->lli, req->count * sizeof(*list));
+	if (req->mode == 0) {
+		memcpy(list, req->lli, req->count * sizeof(*list));
 
-	// The element after the last one has a cycle bit that doesn't match, so
-	// the engine stops there and raises the stop MSI.
-	memset(&list[req->count], 0, sizeof(*list));
+		// The element after the last one has a cycle bit that doesn't
+		// match, so the engine stops there and raises the stop MSI.
+		memset(&list[req->count], 0, sizeof(*list));
+	}
 
 	// The MSI's address and data can change with its affinity, so take
 	// them fresh. Multi-message MSI puts the vector in the low data bits.
@@ -339,13 +379,22 @@ static void dma_start_locked(struct blackhole_device *bh)
 	hdma_write(bh, HDMA_MSI_ABORT_HIGH, msg.address_hi);
 	hdma_write(bh, HDMA_MSI_MSGD, data);
 
-	hdma_write(bh, HDMA_LLP_LOW, lower_32_bits(dma->list_axi));
-	hdma_write(bh, HDMA_LLP_HIGH, upper_32_bits(dma->list_axi));
-	hdma_write(bh, HDMA_CYCLE_SYNC, HDMA_CYCLE_SYNC_CCS | HDMA_CYCLE_SYNC_CB);
+	hdma_write(bh, HDMA_INT_SETUP, HDMA_INT_SETUP_VALUE);
 
-	// The list must be in memory before the doorbell.
-	dma_wmb();
-	hdma_write(bh, HDMA_DOORBELL, HDMA_DOORBELL_START);
+	if (req->mode == 0) {
+		hdma_write(bh, HDMA_CONTROL1, HDMA_CONTROL1_LLEN);
+		hdma_write(bh, HDMA_LLP_LOW, lower_32_bits(dma->list_axi));
+		hdma_write(bh, HDMA_LLP_HIGH, upper_32_bits(dma->list_axi));
+		hdma_write(bh, HDMA_CYCLE_SYNC, HDMA_CYCLE_SYNC_CCS | HDMA_CYCLE_SYNC_CB);
+
+		// The list must be in memory before the doorbell.
+		dma_wmb();
+		hdma_write(bh, HDMA_DOORBELL, HDMA_DOORBELL_START);
+	} else {
+		hdma_write(bh, HDMA_CONTROL1, 0);
+		req->next = 1;
+		dma_start_reg_xfer(bh, &req->lli[0]);
+	}
 
 	timeout_ms = min_t(u64, DMA_TIMEOUT_BASE_MS + DIV_ROUND_UP_ULL(req->bytes, SZ_1M),
 			   DMA_TIMEOUT_MAX_MS);
@@ -441,6 +490,10 @@ static bool dma_handle_status_locked(struct blackhole_device *bh, u32 status)
 	if (status & HDMA_INT_ABORT) {
 		dev_warn_ratelimited(&bh->tt.pdev->dev, "DMA aborted (status 0x%x)\n", status);
 		dma_abort_active_locked(bh, -EIO);
+	} else if (dma->active->mode == 1 && dma->active->next < dma->active->count) {
+		// Mode 1: the next descriptor of the same request.
+		dma_start_reg_xfer(bh, &dma->active->lli[dma->active->next++]);
+		return true;
 	} else {
 		dma_finish_active_locked(bh, 0);
 	}
@@ -585,49 +638,178 @@ static int dma_build_request(struct bh_dma *dma, struct bh_dma_request *req,
 			req->nregions++;
 		}
 
-		req->lli[i].control = cpu_to_le32(LLI_CB);
+		if (req->mode == 2 || req->mode == 3) {
+			// Polled: one data window, pointed at region r when the
+			// descriptor runs.
+			req->lli[i].control = cpu_to_le32(r);
+			req->lli[i].dar = cpu_to_le64(TLB_2M_AXI_ADDR(dma->data_tlb[0]) + offset);
+		} else {
+			req->lli[i].control = cpu_to_le32(LLI_CB);
+			req->lli[i].dar = cpu_to_le64(TLB_2M_AXI_ADDR(dma->data_tlb[r]) + offset);
+		}
 		req->lli[i].size = cpu_to_le32(d->size);
 		req->lli[i].sar = cpu_to_le64(d->src);
-		req->lli[i].dar = cpu_to_le64(TLB_2M_AXI_ADDR(dma->data_tlb[r]) + offset);
 		req->bytes += d->size;
 	}
 
 	return 0;
 }
 
-// Queue a request. Called with reset_rwsem held shared on a current fd.
-// Returns -EIOCBQUEUED once the request is queued; its CQE comes later.
-int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
-		 const struct tenstorrent_dma_write *args)
+// Modes 2 and 3: run a request in the caller's context, one register-mode
+// transfer per descriptor, polling for each to end. The caller holds
+// reset_rwsem shared for the whole request, so no reset, suspend or removal
+// can start under it and there is nothing to quiesce.
+static int dma_run_polled(struct blackhole_device *bh, struct bh_dma_request *req)
+{
+	struct bh_dma *dma = &bh->dma;
+	u32 cur = U32_MAX;
+	int ret = 0;
+	u32 i;
+
+	mutex_lock(&dma->poll_mutex);
+
+	if (!READ_ONCE(dma->enabled)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	hdma_write(bh, HDMA_INT_SETUP, HDMA_INT_SETUP_POLLED);
+
+	if (req->mode >= 4) {
+		// The whole request as one chain, as mode 0 builds it, but
+		// waited for here instead of by MSI.
+		struct bh_hdma_lli *list = dma->list;
+		ktime_t deadline;
+		unsigned int spins = 0;
+		u32 status;
+
+		for (i = 0; i < req->nregions; i++)
+			blackhole_configure_tlb_2M(bh, dma->data_tlb[i], &req->region[i]);
+		ioread32(bh->tlb_regs);
+
+		memcpy(list, req->lli, req->count * sizeof(*list));
+		memset(&list[req->count], 0, sizeof(*list));
+
+		hdma_write(bh, HDMA_CONTROL1, HDMA_CONTROL1_LLEN);
+		hdma_write(bh, HDMA_LLP_LOW, lower_32_bits(dma->list_axi));
+		hdma_write(bh, HDMA_LLP_HIGH, upper_32_bits(dma->list_axi));
+		hdma_write(bh, HDMA_CYCLE_SYNC, HDMA_CYCLE_SYNC_CCS | HDMA_CYCLE_SYNC_CB);
+		dma_wmb();
+		hdma_write(bh, HDMA_DOORBELL, HDMA_DOORBELL_START);
+
+		deadline = ktime_add_ms(ktime_get(), DMA_TIMEOUT_BASE_MS + DIV_ROUND_UP_ULL(req->bytes, SZ_1M));
+		for (;;) {
+			status = hdma_read(bh, HDMA_INT_STAT);
+			if (status & (HDMA_INT_STOP | HDMA_INT_ABORT))
+				break;
+			if ((++spins & 0xff) == 0) {
+				if (ktime_after(ktime_get(), deadline)) {
+					status = 0;
+					break;
+				}
+				cond_resched();
+			}
+			cpu_relax();
+		}
+
+		if (status)
+			hdma_write(bh, HDMA_INT_CLEAR, status);
+
+		if (!(status & HDMA_INT_STOP) || (status & HDMA_INT_ABORT)) {
+			ret = status ? -EIO : -ETIMEDOUT;
+			dev_warn_ratelimited(&bh->tt.pdev->dev, "Polled DMA chain failed (status 0x%x)\n", status);
+			spin_lock_irq(&dma->lock);
+			if (!hdma_reset_channel(bh)) {
+				dma->enabled = false;
+				dma->stuck = true;
+			}
+			spin_unlock_irq(&dma->lock);
+		}
+		goto out;
+	}
+
+	hdma_write(bh, HDMA_CONTROL1, 0);
+
+	for (i = 0; i < req->count; i++) {
+		const struct bh_hdma_lli *e = &req->lli[i];
+		u32 r = le32_to_cpu(e->control);
+		ktime_t deadline;
+		unsigned int spins = 0;
+		u32 status;
+
+		if (r != cur) {
+			blackhole_configure_tlb_2M(bh, dma->data_tlb[0], &req->region[r]);
+			ioread32(bh->tlb_regs);
+			cur = r;
+		}
+
+		dma_start_reg_xfer(bh, e);
+
+		deadline = ktime_add_ms(ktime_get(), DMA_POLL_TIMEOUT_MS);
+		for (;;) {
+			status = hdma_read(bh, HDMA_INT_STAT);
+			if (status & (HDMA_INT_STOP | HDMA_INT_ABORT))
+				break;
+			if ((++spins & 0xff) == 0) {
+				if (ktime_after(ktime_get(), deadline)) {
+					status = 0;
+					break;
+				}
+				cond_resched();
+			}
+			cpu_relax();
+		}
+
+		if (status)
+			hdma_write(bh, HDMA_INT_CLEAR, status);
+
+		if (!(status & HDMA_INT_STOP) || (status & HDMA_INT_ABORT)) {
+			ret = status ? -EIO : -ETIMEDOUT;
+			dev_warn_ratelimited(&bh->tt.pdev->dev, "Polled DMA failed (status 0x%x, descriptor %u)\n",
+					     status, i);
+			spin_lock_irq(&dma->lock);
+			if (!hdma_reset_channel(bh)) {
+				dma->enabled = false;
+				dma->stuck = true;
+			}
+			spin_unlock_irq(&dma->lock);
+			break;
+		}
+
+		if ((i & 31) == 31)
+			cond_resched();
+	}
+
+out:
+	mutex_unlock(&dma->poll_mutex);
+	return ret;
+}
+
+// Check a request from user space and build it, counted as in flight for its
+// fd. Called with reset_rwsem held shared on a current fd.
+static struct bh_dma_request *dma_prepare(struct chardev_private *priv, const struct tenstorrent_dma_write *args)
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(priv->device);
 	struct bh_dma *dma = &bh->dma;
 	struct tenstorrent_dma_desc *descs;
 	struct bh_dma_request *req;
-	unsigned long flags;
 	u32 i;
 	int ret;
 
-	BUILD_BUG_ON(sizeof(req) > sizeof(cmd->pdu));
-
 	if (!READ_ONCE(dma->enabled))
-		return -EOPNOTSUPP;
+		return ERR_PTR(-EOPNOTSUPP);
 
 	if (args->flags != 0 || args->count == 0 || args->count > TENSTORRENT_DMA_MAX_DESCS)
-		return -EINVAL;
-
-	// A shortcut: the count is checked again under the lock.
-	if (READ_ONCE(dma->nqueued) >= TENSTORRENT_DMA_MAX_QUEUED)
-		return -EBUSY;
+		return ERR_PTR(-EINVAL);
 
 	// Charged to the submitter, as user space decides how many there are.
 	req = kvzalloc(struct_size(req, lli, args->count), GFP_KERNEL_ACCOUNT);
 	if (!req)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
-	req->cmd = cmd;
 	req->priv = priv;
 	req->count = args->count;
+	req->mode = READ_ONCE(bh_dma_mode);
 
 	// Everything is checked and run from this copy.
 	descs = kvmalloc_array(args->count, sizeof(*descs), GFP_KERNEL_ACCOUNT);
@@ -662,7 +844,67 @@ int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 	mutex_unlock(&priv->mutex);
 
 	kvfree(descs);
+	return req;
 
+err_free_descs:
+	kvfree(descs);
+err_free_req:
+	kvfree(req);
+	return ERR_PTR(ret);
+}
+
+// REVIEW EXPERIMENT: the same request as a plain blocking ioctl. Always
+// polled, whatever dma_mode says.
+int bh_dma_write_sync(struct chardev_private *priv, const struct tenstorrent_dma_write *args)
+{
+	struct blackhole_device *bh = tt_dev_to_bh_dev(priv->device);
+	struct bh_dma_request *req;
+	unsigned int saved = READ_ONCE(bh_dma_mode);
+	int ret;
+
+	if (saved < 2)
+		return -EOPNOTSUPP;
+
+	req = dma_prepare(priv, args);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+
+	ret = dma_run_polled(bh, req);
+	atomic_dec(&priv->dma_inflight);
+	kvfree(req);
+	return ret;
+}
+
+// Queue a request. Called with reset_rwsem held shared on a current fd.
+// Returns -EIOCBQUEUED once the request is queued; its CQE comes later.
+int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
+		 const struct tenstorrent_dma_write *args)
+{
+	struct blackhole_device *bh = tt_dev_to_bh_dev(priv->device);
+	struct bh_dma *dma = &bh->dma;
+	struct bh_dma_request *req;
+	unsigned long flags;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(req) > sizeof(cmd->pdu));
+
+	// A shortcut: the count is checked again under the lock.
+	if (READ_ONCE(dma->nqueued) >= TENSTORRENT_DMA_MAX_QUEUED)
+		return -EBUSY;
+
+	req = dma_prepare(priv, args);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+
+	if (req->mode >= 2) {
+		// Completes inline: io_uring posts the CQE from the return value.
+		ret = dma_run_polled(bh, req);
+		atomic_dec(&priv->dma_inflight);
+		kvfree(req);
+		return ret;
+	}
+
+	req->cmd = cmd;
 	*(struct bh_dma_request **)cmd->pdu = req;
 
 	spin_lock_irqsave(&dma->lock, flags);
@@ -688,8 +930,6 @@ int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 
 	return -EIOCBQUEUED;
 
-err_free_descs:
-	kvfree(descs);
 err_free_req:
 	kvfree(req);
 	return ret;
@@ -711,6 +951,11 @@ void bh_dma_interrupt(struct blackhole_device *bh)
 
 int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 		 const struct tenstorrent_dma_write *args)
+{
+	return -EOPNOTSUPP;
+}
+
+int bh_dma_write_sync(struct chardev_private *priv, const struct tenstorrent_dma_write *args)
 {
 	return -EOPNOTSUPP;
 }

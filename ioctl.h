@@ -625,6 +625,9 @@ struct tenstorrent_noc_io {
  */
 #define TENSTORRENT_URING_CMD_DMA_WRITE	_IO(TENSTORRENT_IOCTL_MAGIC, 32)
 
+/* REVIEW EXPERIMENT: the same request as a blocking ioctl; arg is a struct tenstorrent_dma_write. */
+#define TENSTORRENT_IOCTL_DMA_WRITE	_IO(TENSTORRENT_IOCTL_MAGIC, 33)
+
 #define TENSTORRENT_DMA_WINDOWS		8
 #define TENSTORRENT_DMA_WINDOW_SIZE	(1U << 21)
 #define TENSTORRENT_DMA_MAX_DESCS	1024

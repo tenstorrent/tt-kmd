@@ -6,6 +6,7 @@
 
 #include <linux/types.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -42,6 +43,8 @@ struct bh_dma {
 	struct bh_dma_request *active;	// Request the engine is running, or NULL
 	unsigned long deadline;		// jiffies by which active must be done
 	struct delayed_work timeout_work;
+
+	struct mutex poll_mutex;	// REVIEW EXPERIMENT: one polled request at a time
 };
 
 // 2M windows taken out of the pool for DMA: the data windows, then the list window.
@@ -55,5 +58,8 @@ void bh_dma_resume(struct tenstorrent_device *tt_dev);
 void bh_dma_interrupt(struct blackhole_device *bh);
 int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 		 const struct tenstorrent_dma_write *args);
+
+extern unsigned int bh_dma_mode;
+int bh_dma_write_sync(struct chardev_private *priv, const struct tenstorrent_dma_write *args);
 
 #endif

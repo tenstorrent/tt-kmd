@@ -33,6 +33,7 @@
 #include "module.h"
 #include "tlb.h"
 #include "uring_compat.h"
+#include "blackhole.h"
 
 #define TT_POWER_FLAG_ALL 0x7FFF
 
@@ -1130,6 +1131,19 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_noc_write(priv, (struct tenstorrent_noc_io __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_DMA_WRITE: {
+			// REVIEW EXPERIMENT: blocking DMA.
+			struct tenstorrent_dma_write args;
+
+			if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+				ret = -EFAULT;
+			else if (tt_dev->dev_class == &blackhole_class)
+				ret = bh_dma_write_sync(priv, &args);
+			else
+				ret = -EOPNOTSUPP;
+			break;
+		}
+
 		default:
 			ret = -EINVAL;
 			break;
@@ -1163,6 +1177,11 @@ static int tt_cdev_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
 	args.descs = READ_ONCE(payload->descs);
 	args.count = READ_ONCE(payload->count);
 	args.flags = READ_ONCE(payload->flags);
+
+	// REVIEW EXPERIMENT, modes 3 and 5: run the polled transfer in an io-wq worker
+	// rather than in the submitter.
+	if ((READ_ONCE(bh_dma_mode) == 3 || READ_ONCE(bh_dma_mode) == 5) && (issue_flags & IO_URING_F_NONBLOCK))
+		return -EAGAIN;
 
 	// A reset can hold reset_rwsem for a long time. Don't block the
 	// submitting task on it: io_uring retries from a worker, which may block.

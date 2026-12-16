@@ -1,0 +1,16 @@
+Testing /dev/tenstorrent/0 @ 0000:c1:00.0
+No huge pages could be allocated for VerifyPinPagesContiguous, test skipped.
+No 2MB huge pages available, private hugetlb part of VerifyPinPagesNoPrivateFile skipped.
+Testing /dev/tenstorrent/1 @ 0000:01:00.0
+No huge pages could be allocated for VerifyPinPagesContiguous, test skipped.
+No 2MB huge pages available, private hugetlb part of VerifyPinPagesNoPrivateFile skipped.
+Testing /dev/tenstorrent/2 @ 0000:41:00.0
+No huge pages could be allocated for VerifyPinPagesContiguous, test skipped.
+No 2MB huge pages available, private hugetlb part of VerifyPinPagesNoPrivateFile skipped.
+Testing /dev/tenstorrent/3 @ 0000:42:00.0
+No huge pages could be allocated for VerifyPinPagesContiguous, test skipped.
+No 2MB huge pages available, private hugetlb part of VerifyPinPagesNoPrivateFile skipped.
+
+real	1m1.491s
+user	0m0.765s
+sys	0m54.946s

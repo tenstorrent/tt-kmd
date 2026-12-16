@@ -429,6 +429,8 @@ static void unpin_pinned_page_range(struct chardev_private *priv,
 
 	teardown_outbound_iatu(priv, pinning->outbound_iatu_region);
 
+	if (pinning->dma_size)
+		dma_unmap_page(&priv->device->pdev->dev, pinning->dma_handle, pinning->dma_size, dir);
 	dma_unmap_sgtable(&priv->device->pdev->dev, &pinning->dma_mapping, dir, 0);
 	free_chained_sgt(&pinning->dma_mapping);
 
@@ -693,6 +695,8 @@ long ioctl_pin_pages(struct chardev_private *priv,
 	int pages_pinned;
 	struct pinned_page_range *pinning;
 	struct sg_table dma_mapping = {};
+	dma_addr_t dma_handle = 0;
+	size_t dma_size = 0;
 	long ret;
 	u32 bytes_to_copy;
 	u64 noc_address = 0;
@@ -838,21 +842,48 @@ long ioctl_pin_pages(struct chardev_private *priv,
 	} else {
 		int i;
 
+		// Without IOMMU translation the device is given one address for the whole
+		// pinning, so the pages must be physically contiguous.  Hugepages are the
+		// practical way for userspace to get that.
 		for (i = 1; i < pages_pinned; i++) {
 			if (page_to_pfn(pages[i]) != page_to_pfn(pages[i-1]) + 1) {
-				dev_err(&priv->device->pdev->dev, "pages discontiguous at %d\n", i);
+				dev_err(&priv->device->pdev->dev,
+					"pages discontiguous at %d: without an IOMMU a pinning must be physically contiguous (use hugepages)\n",
+					i);
 				ret = -EINVAL;
 				goto err_unpin_pages;
 			}
 		}
 
-		out.physical_address = page_to_phys(pages[0]);
+		// An untrusted device with no IOMMU gets SWIOTLB force-bouncing, and a
+		// long-term pinning cannot live in a bounce buffer: the device would write
+		// to the bounce pages and the host would read the originals.
+		if (priv->device->pdev->untrusted) {
+			dev_err(&priv->device->pdev->dev,
+				"cannot pin pages for an untrusted device without IOMMU translation\n");
+			ret = -EOPNOTSUPP;
+			goto err_unpin_pages;
+		}
+
+		// page_to_phys is the CPU's view.  The device's view is what dma_map_page
+		// returns; the two differ on any platform with a DMA offset, and that address
+		// is what both the caller and the iATU need.
+		dma_size = (size_t)pages_pinned << PAGE_SHIFT;
+		dma_handle = dma_map_page(&priv->device->pdev->dev, pages[0], 0, dma_size, dir);
+		if (dma_mapping_error(&priv->device->pdev->dev, dma_handle)) {
+			dev_err(&priv->device->pdev->dev, "dma_map_page failed for %zu bytes\n", dma_size);
+			dma_size = 0;
+			ret = -ENOMEM;
+			goto err_unpin_pages;
+		}
+
+		out.physical_address = dma_handle;
 
 		if (noc_dma) {
 			ret = setup_noc_dma(priv, top_down, in.size, out.physical_address, &noc_address);
 
 			if (ret < 0)
-				goto err_unpin_pages;
+				goto err_dma_unmap;
 			iatu_region = ret;
 		}
 	}
@@ -868,6 +899,8 @@ long ioctl_pin_pages(struct chardev_private *priv,
 	pinning->page_count = nr_pages;
 	pinning->pages = pages;
 	pinning->dma_mapping = dma_mapping;
+	pinning->dma_handle = dma_handle;
+	pinning->dma_size = dma_size;
 	pinning->virtual_address = in.virtual_address;
 	pinning->outbound_iatu_region = iatu_region;
 	pinning->read_only = read_only;
@@ -892,9 +925,12 @@ long ioctl_pin_pages(struct chardev_private *priv,
 err_teardown_iatu:
 	// teardown_outbound_iatu is a no-op when iatu_region == -1.
 	// dma_unmap_sgtable and free_chained_sgt are no-ops on the
-	// zero-initialized dma_mapping from the non-IOMMU path.
+	// zero-initialized dma_mapping from the non-IOMMU path, and
+	// dma_size is 0 on the IOMMU path.
 	teardown_outbound_iatu(priv, iatu_region);
 err_dma_unmap:
+	if (dma_size)
+		dma_unmap_page(&priv->device->pdev->dev, dma_handle, dma_size, dir);
 	dma_unmap_sgtable(&priv->device->pdev->dev, &dma_mapping, dir, 0);
 err_free_sgt:
 	free_chained_sgt(&dma_mapping);

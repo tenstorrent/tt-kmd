@@ -70,7 +70,11 @@ void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev);
 void tenstorrent_forget_iatus(struct tenstorrent_device *tt_dev);
 void tenstorrent_remove_memory_cleanup(struct tenstorrent_device *tt_dev);
 void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev);
-bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev);
+// Revokes every TLB export of the device, so it can be reset under importers,
+// and waits until no importer can reach them. Returns -EBUSY, revoking nothing,
+// if an importer cannot be revoked, and -ETIMEDOUT, with the exports revoked,
+// if importers do not unmap in time.
+int tenstorrent_revoke_tlb_dmabufs_for_reset(struct tenstorrent_device *tt_dev);
 bool is_iommu_translated(struct device *dev);
 
 #define TENSTORRENT_MAX_OUTBOUND_IATU_REGIONS 16

@@ -406,6 +406,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	struct tenstorrent_device *tt_dev = priv->device;
 	struct pci_dev *pdev = priv->device->pdev;
 	bool ok;
+	int ret;
 	u32 bytes_to_copy;
 
 	struct tenstorrent_reset_device_in in;
@@ -416,20 +417,20 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	if (copy_from_user(&in, &arg->in, sizeof(in)) != 0)
 		return -EFAULT;
 
-	// Refuse a destructive in-place reset while any TLB window is exported as
-	// a dma-buf: an importer may be doing peer-to-peer DMA into it, and a
-	// pin-only importer cannot be revoked to make the reset safe. See the
-	// EXPORT_TLB_DMABUF rationale in ioctl.h. RESTORE_STATE and the POST_RESET
-	// flags are the re-init halves of a reset sequence, not destructive, so
-	// they are left alone.
+	// Before a destructive in-place reset, stop every importer of an exported
+	// TLB window: peer-to-peer DMA into a resetting device can wedge the host.
+	// See the EXPORT_TLB_DMABUF rationale in ioctl.h. RESTORE_STATE and the
+	// POST_RESET flags are the re-init halves of a reset sequence, not
+	// destructive, so they are left alone.
 	switch (in.flags) {
 	case TENSTORRENT_RESET_DEVICE_RESET_PCIE_LINK:
 	case TENSTORRENT_RESET_DEVICE_CONFIG_WRITE:
 	case TENSTORRENT_RESET_DEVICE_USER_RESET:
 	case TENSTORRENT_RESET_DEVICE_ASIC_RESET:
 	case TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET:
-		if (tenstorrent_has_tlb_dmabuf_exports(tt_dev))
-			return -EBUSY;
+		ret = tenstorrent_revoke_tlb_dmabufs_for_reset(tt_dev);
+		if (ret)
+			return ret;
 		break;
 	default:
 		break;

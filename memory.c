@@ -37,6 +37,11 @@
 #define dma_buf_invalidate_mappings(dmabuf) dma_buf_move_notify(dmabuf)
 #endif
 
+// 5.10 renamed iommu_flush_tlb_all() to iommu_flush_iotlb_all().
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#define iommu_flush_iotlb_all(domain) iommu_flush_tlb_all(domain)
+#endif
+
 // Compatibility for kernels < 5.8 (mmap_sem vs mmap_lock)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
 #define mmap_read_lock(mm)       down_read(&(mm)->mmap_sem)

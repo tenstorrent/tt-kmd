@@ -1,0 +1,405 @@
+Stage: SETUP
+Stage: DETECT
+Stage: FLASH
+	Sub Stage: VERIFY
+		Verifying fw-package can be flashed
+		Verifying fw-package can be flashed: complete
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'cmfw' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'safeimg' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+Boot-critical image 'failover' is described differently by the firmware bundle than by the chip; it will be rewritten. Do not power off the board until the update completes.
+		Flashing devices, this might take a minute...
+		Verifying Blackhole[0] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[0]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[0] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[1] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[1]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[1] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[2] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[2]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[2] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[3] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[3]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[3] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[4] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[4]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[4] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[5] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[5]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[5] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[6] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[6]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[6] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[7] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[7]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[7] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[8] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[8]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[8] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[9] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[9]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[9] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[10] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[10]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[10] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[11] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[11]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[11] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[12] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[12]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[12] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[13] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[13]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[13] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[14] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[14]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[14] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[15] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[15]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[15] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[16] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[16]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[16] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[17] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[17]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[17] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[18] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[18]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[18] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[19] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[19]
+All 32 chips found in "/dev/tenstorrent"
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[19] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[20] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[20]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[20] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[21] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[21]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[21] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[22] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[22]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[22] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[23] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[23]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[23] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[24] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[24]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[24] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[25] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[25]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[25] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[26] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[26]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[26] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[27] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[27]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[27] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[28] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[28]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[28] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[29] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[29]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[29] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[30] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[30]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[30] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+		Verifying Blackhole[31] can be flashed... SUCCESS
+	Stage: FLASH
+		Sub Stage FLASH Step 1: Blackhole[31]
+			ROM version is: (19, 15, 0, 0). tt-flash version is: (19, 17, 99, 0)
+			FW bundle version > ROM version. ROM is being updated.
+			SPI EEPROM is 0x20bb20, which this firmware supports
+		Sub Stage FLASH Step 2: Blackhole[31] {Galaxy Blackhole}
+			Writing new firmware... SUCCESS
+			Firmware verification... SUCCESS
+Stage: RESET
+ 		Issuing USER_RESET on 32 devices before IPMI reset... 
+ 		Resetting Galaxy trays with reset command... 
+Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF
+WARNING! This Galaxy is on BMC < v0.05.22, so reset without PCIe retimer (op_mode 0x3) is not supported. Upgrade BMC firmware to v0.05.22 or later to enable it.
+Falling back to legacy retimer reset (op_mode 0x0)...
+Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x0 0xF
+Galaxy reset started, will wait 30 seconds for it to complete
+Galaxy reset completed
+ 		Issuing POST_RESET on 32 devices after IPMI reset... 
+ 		Re-initializing boards after reset.... 
+ 		Re-initialized 32 boards after reset. 
+FLASH SUCCESS

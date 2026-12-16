@@ -1,0 +1,38 @@
+Unable to send RAW command (channel=0x0 netfn=0x30 lun=0x0 cmd=0x8b rsp=0xc9): Parameter out of range
+
+resetting 32 devices with RESET_PCIE_LINK, then USER_RESET
+resetting through IPMI
+IPMI reset with op mode 0x3 failed; retrying with op mode 0x0. Update your BMC firmware.
+device 13: reset complete after 0.4 s
+device 5: reset complete after 0.4 s
+device 21: reset complete after 0.4 s
+device 29: reset complete after 0.4 s
+device 0: reset complete after 0.6 s
+device 2: reset complete after 0.6 s
+device 1: reset complete after 0.6 s
+device 7: reset complete after 0.6 s
+device 10: reset complete after 0.6 s
+device 11: reset complete after 0.6 s
+device 3: reset complete after 0.6 s
+device 4: reset complete after 0.6 s
+device 14: reset complete after 0.6 s
+device 15: reset complete after 0.6 s
+device 16: reset complete after 0.6 s
+device 17: reset complete after 0.6 s
+device 12: reset complete after 0.6 s
+device 6: reset complete after 0.6 s
+device 24: reset complete after 0.6 s
+device 20: reset complete after 0.6 s
+device 19: reset complete after 0.6 s
+device 22: reset complete after 0.6 s
+device 23: reset complete after 0.6 s
+device 18: reset complete after 0.6 s
+device 25: reset complete after 0.6 s
+device 28: reset complete after 0.6 s
+device 30: reset complete after 0.6 s
+device 27: reset complete after 0.6 s
+device 8: reset complete after 0.8 s
+device 26: reset complete after 1.8 s
+device 31: reset complete after 2.8 s
+device 9: reset complete after 2.8 s
+32 of 32 devices reset

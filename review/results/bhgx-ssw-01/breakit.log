@@ -1,0 +1,240 @@
+== T1: 8 processes, 32 in flight each, 3 s (queue holds 128)
+kv 1 19584 32 32 4 8 | 1.109 1057.2 1873 56607 30.2 17 4274.9 4312.2 1005 0/0
+  errno 16 (Device or resource busy): 1005
+kv 1 19584 32 32 4 8 | 4.630 4415.3 7621 236409 31.0 20 2022.0 4298.1 1003 0/0
+  errno 16 (Device or resource busy): 1003
+kv 1 19584 32 32 4 8 | 1.519 1448.4 2423 77551 32.0 21 4217.5 4230.0 1010 0/0
+  errno 16 (Device or resource busy): 1010
+kv 1 19584 32 32 4 8 | 0.895 853.6 1428 45703 32.0 21 4222.2 4231.9 1012 0/0
+  errno 16 (Device or resource busy): 1012
+kv 1 19584 32 32 4 8 | 6.202 5915.0 10229 316703 31.0 25 1088.7 4265.7 1005 0/0
+  errno 16 (Device or resource busy): 1005
+kv 1 19584 32 32 4 8 | 3.389 3231.8 5543 173038 31.2 17 3008.3 4211.4 1003 0/0
+  errno 16 (Device or resource busy): 1003
+kv 1 19584 32 32 4 8 | 1.821 1737.0 3100 93005 30.0 19 4212.0 4246.7 1001 0/0
+  errno 16 (Device or resource busy): 1001
+kv 1 19584 32 32 4 8 | 18.749 17880.5 30756 957364 31.1 22 1035.7 1062.4 0 0/0
+== T2: greedy fd (2 MiB descriptors, 64 in flight) against one 4 KiB write at a time
+seq 1 4096 1 1 1 8 | 0.000 0.1 26 26 1.0 0 38488.7 38523.8 0 0/0
+seq 1 2097152 1024 64 1 8 | 27.897 26604.4 1663 13302 8.0 1 38489.4 38518.4 0 0/0
+== T3: kill -9 mid-flight, 20 times, then verify
+kv 1 19584 32 1 4 8 | 1.415 1349.9 2322 72277 31.1 94 40.1 42.7 0 0/433920
+== T4: IRQ affinity of every tenstorrent vector changed 2000 times under load
+kv 1 19584 32 4 4 8 | 18.666 17801.6 30621 953140 31.1 22 132.3 138.0 0 0/0
+== T5: reset under load (../tools/reset --galaxy), then verify
+kv 1 19584 32 4 4 8 | 10.761 10262.4 17652 549476 31.1 13 131.3 133.7 1004 0/0
+  errno 19 (No such device): 1004
+Unable to send RAW command (channel=0x0 netfn=0x30 lun=0x0 cmd=0x8b rsp=0xc9): Parameter out of range
+
+resetting 32 devices with RESET_PCIE_LINK, then USER_RESET
+resetting through IPMI
+IPMI reset with op mode 0x3 failed; retrying with op mode 0x0. Update your BMC firmware.
+device 5: reset complete after 0.4 s
+device 21: reset complete after 0.4 s
+device 13: reset complete after 0.4 s
+device 29: reset complete after 0.4 s
+device 7: reset complete after 0.6 s
+device 15: reset complete after 0.6 s
+device 26: reset complete after 0.6 s
+device 27: reset complete after 0.6 s
+device 31: reset complete after 0.7 s
+device 14: reset complete after 1.6 s
+device 22: reset complete after 1.6 s
+device 11: reset complete after 1.6 s
+device 9: reset complete after 1.6 s
+device 23: reset complete after 1.6 s
+device 8: reset complete after 1.6 s
+device 20: reset complete after 1.6 s
+device 25: reset complete after 1.6 s
+device 2: reset complete after 1.6 s
+device 24: reset complete after 1.6 s
+device 6: reset complete after 1.6 s
+device 0: reset complete after 1.6 s
+device 16: reset complete after 1.6 s
+device 3: reset complete after 1.6 s
+device 19: reset complete after 1.6 s
+device 18: reset complete after 1.6 s
+device 1: reset complete after 1.6 s
+device 17: reset complete after 1.6 s
+device 10: reset complete after 1.6 s
+device 12: reset complete after 1.6 s
+device 30: reset complete after 1.6 s
+device 28: reset complete after 1.8 s
+device 4: reset complete after 3.7 s
+32 of 32 devices reset
+kv 1 19584 32 1 4 8 | 1.411 1345.3 2314 72033 31.1 94 39.9 42.2 0 0/432384
+== kernel messages during the run
+[439638.203052] tenstorrent 0000:46:00.0: SMC: [00:00:30.108,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.203067] tenstorrent 0000:06:00.0: SMC: [00:00:29.900,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.203943] tenstorrent 0000:c6:00.0: SMC: [00:00:30.314,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.403483] tenstorrent 0000:01:00.0: SMC: [00:00:29.768,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.403486] tenstorrent 0000:03:00.0: SMC: [00:00:29.822,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404096] tenstorrent 0000:08:00.0: SMC: [00:00:29.952,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404135] tenstorrent 0000:05:00.0: SMC: [00:00:29.874,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404162] tenstorrent 0000:44:00.0: SMC: [00:00:30.057,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404168] tenstorrent 0000:43:00.0: SMC: [00:00:30.030,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404187] tenstorrent 0000:04:00.0: SMC: [00:00:29.848,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404217] tenstorrent 0000:45:00.0: SMC: [00:00:30.083,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404253] tenstorrent 0000:48:00.0: SMC: [00:00:30.160,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404393] tenstorrent 0000:c7:00.0: SMC: [00:00:30.341,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404420] tenstorrent 0000:c1:00.0: SMC: [00:00:30.186,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404427] tenstorrent 0000:c2:00.0: SMC: [00:00:30.212,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404459] tenstorrent 0000:07:00.0: SMC: [00:00:29.926,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404478] tenstorrent 0000:c5:00.0: SMC: [00:00:30.289,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404492] tenstorrent 0000:02:00.0: SMC: [00:00:29.795,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404505] tenstorrent 0000:c8:00.0: SMC: [00:00:30.367,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404524] tenstorrent 0000:c4:00.0: SMC: [00:00:30.263,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404661] tenstorrent 0000:82:00.0: SMC: [00:00:30.419,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404695] tenstorrent 0000:c3:00.0: SMC: [00:00:30.237,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404906] tenstorrent 0000:47:00.0: SMC: [00:00:30.134,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404910] tenstorrent 0000:85:00.0: SMC: [00:00:30.498,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.404932] tenstorrent 0000:84:00.0: SMC: [00:00:30.472,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.405008] tenstorrent 0000:87:00.0: SMC: [00:00:30.550,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.405228] tenstorrent 0000:81:00.0: SMC: [00:00:30.392,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.603981] tenstorrent 0000:41:00.0: SMC: [00:00:29.978,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.604879] tenstorrent 0000:83:00.0: SMC: [00:00:30.445,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.606172] tenstorrent 0000:42:00.0: SMC: [00:00:30.004,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439638.606465] tenstorrent 0000:88:00.0: SMC: [00:00:30.575,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439639.203721] tenstorrent 0000:86:00.0: SMC: [00:00:30.524,000] <wrn> gddr: Skipping GDDR PHY powerdown on Galaxy
+[439667.842912] tenstorrent 0000:05:00.0: DMA available, completions on vector 1
+[439667.842961] tenstorrent 0000:03:00.0: DMA available, completions on vector 1
+[439667.842962] tenstorrent 0000:41:00.0: DMA available, completions on vector 1
+[439667.882611] tenstorrent 0000:06:00.0: DMA available, completions on vector 1
+[439667.914622] tenstorrent 0000:86:00.0: DMA available, completions on vector 1
+[439668.050713] tenstorrent 0000:44:00.0: DMA available, completions on vector 1
+[439668.050754] tenstorrent 0000:02:00.0: DMA available, completions on vector 1
+[439668.050758] tenstorrent 0000:07:00.0: DMA available, completions on vector 1
+[439668.066627] tenstorrent 0000:04:00.0: DMA available, completions on vector 1
+[439668.126267] tenstorrent 0000:87:00.0: DMA available, completions on vector 1
+[439668.126275] tenstorrent 0000:47:00.0: DMA available, completions on vector 1
+[439668.126278] tenstorrent 0000:c3:00.0: DMA available, completions on vector 1
+[439668.146622] tenstorrent 0000:46:00.0: DMA available, completions on vector 1
+[439668.226725] tenstorrent 0000:43:00.0: DMA available, completions on vector 1
+[439668.227433] tenstorrent 0000:84:00.0: DMA available, completions on vector 1
+[439668.234629] tenstorrent 0000:85:00.0: DMA available, completions on vector 1
+[439668.258691] tenstorrent 0000:c8:00.0: DMA available, completions on vector 1
+[439668.258694] tenstorrent 0000:c6:00.0: DMA available, completions on vector 1
+[439668.370888] tenstorrent 0000:c2:00.0: DMA available, completions on vector 1
+[439668.426793] tenstorrent 0000:45:00.0: DMA available, completions on vector 1
+[439668.450698] tenstorrent 0000:c1:00.0: DMA available, completions on vector 1
+[439668.906701] tenstorrent 0000:42:00.0: DMA available, completions on vector 1
+[439668.970692] tenstorrent 0000:08:00.0: DMA available, completions on vector 1
+[439669.010701] tenstorrent 0000:01:00.0: DMA available, completions on vector 1
+[439669.098698] tenstorrent 0000:83:00.0: DMA available, completions on vector 1
+[439669.275843] tenstorrent 0000:81:00.0: DMA available, completions on vector 1
+[439669.275850] tenstorrent 0000:88:00.0: DMA available, completions on vector 1
+[439669.282625] tenstorrent 0000:c5:00.0: DMA available, completions on vector 1
+[439669.378865] tenstorrent 0000:48:00.0: DMA available, completions on vector 1
+[439669.378868] tenstorrent 0000:c7:00.0: DMA available, completions on vector 1
+[439669.434664] tenstorrent 0000:c4:00.0: DMA available, completions on vector 1
+[439670.242768] tenstorrent 0000:82:00.0: DMA available, completions on vector 1
+[439671.165755] tenstorrent 0000:06:00.0: FW log forwarding enabled
+[439671.165836] tenstorrent 0000:c6:00.0: FW log forwarding enabled
+[439671.165838] tenstorrent 0000:46:00.0: FW log forwarding enabled
+[439671.165889] tenstorrent 0000:06:00.0: DMA available, completions on vector 1
+[439671.165966] tenstorrent 0000:c6:00.0: DMA available, completions on vector 1
+[439671.165969] tenstorrent 0000:46:00.0: DMA available, completions on vector 1
+[439671.166269] tenstorrent 0000:86:00.0: FW log forwarding enabled
+[439671.166411] tenstorrent 0000:86:00.0: DMA available, completions on vector 1
+[439671.365548] tenstorrent 0000:08:00.0: FW log forwarding enabled
+[439671.365683] tenstorrent 0000:08:00.0: DMA available, completions on vector 1
+[439671.365711] tenstorrent 0000:48:00.0: FW log forwarding enabled
+[439671.365848] tenstorrent 0000:48:00.0: DMA available, completions on vector 1
+[439671.366457] tenstorrent 0000:83:00.0: FW log forwarding enabled
+[439671.366546] tenstorrent 0000:84:00.0: FW log forwarding enabled
+[439671.366588] tenstorrent 0000:83:00.0: DMA available, completions on vector 1
+[439671.366954] tenstorrent 0000:84:00.0: DMA available, completions on vector 1
+[439671.491036] tenstorrent 0000:88:00.0: FW log forwarding enabled
+[439671.491172] tenstorrent 0000:88:00.0: DMA available, completions on vector 1
+[439672.365791] tenstorrent 0000:08:00.0: SMC: [00:00:00.037,000] <wrn> gddr: asic_location 8 outside gddrcal table (8 rows); CA seed/latch disabled
+[439672.365872] tenstorrent 0000:48:00.0: SMC: [00:00:00.037,000] <wrn> gddr: asic_location 8 outside gddrcal table (8 rows); CA seed/latch disabled
+[439672.375443] tenstorrent 0000:47:00.0: FW log forwarding enabled
+[439672.375444] tenstorrent 0000:42:00.0: FW log forwarding enabled
+[439672.375444] tenstorrent 0000:44:00.0: FW log forwarding enabled
+[439672.375445] tenstorrent 0000:c8:00.0: FW log forwarding enabled
+[439672.375444] tenstorrent 0000:41:00.0: FW log forwarding enabled
+[439672.375445] tenstorrent 0000:c5:00.0: FW log forwarding enabled
+[439672.375445] tenstorrent 0000:03:00.0: FW log forwarding enabled
+[439672.375444] tenstorrent 0000:c7:00.0: FW log forwarding enabled
+[439672.375447] tenstorrent 0000:82:00.0: FW log forwarding enabled
+[439672.375574] tenstorrent 0000:47:00.0: DMA available, completions on vector 1
+[439672.375575] tenstorrent 0000:44:00.0: DMA available, completions on vector 1
+[439672.375576] tenstorrent 0000:41:00.0: DMA available, completions on vector 1
+[439672.375577] tenstorrent 0000:42:00.0: DMA available, completions on vector 1
+[439672.375578] tenstorrent 0000:c8:00.0: DMA available, completions on vector 1
+[439672.375579] tenstorrent 0000:c7:00.0: DMA available, completions on vector 1
+[439672.375580] tenstorrent 0000:c5:00.0: DMA available, completions on vector 1
+[439672.375582] tenstorrent 0000:82:00.0: DMA available, completions on vector 1
+[439672.375584] tenstorrent 0000:03:00.0: DMA available, completions on vector 1
+[439672.375586] tenstorrent 0000:81:00.0: FW log forwarding enabled
+[439672.375648] tenstorrent 0000:c2:00.0: FW log forwarding enabled
+[439672.375648] tenstorrent 0000:43:00.0: FW log forwarding enabled
+[439672.375648] tenstorrent 0000:04:00.0: FW log forwarding enabled
+[439672.375649] tenstorrent 0000:01:00.0: FW log forwarding enabled
+[439672.375649] tenstorrent 0000:c1:00.0: FW log forwarding enabled
+[439672.375649] tenstorrent 0000:c3:00.0: FW log forwarding enabled
+[439672.375649] tenstorrent 0000:02:00.0: FW log forwarding enabled
+[439672.375651] tenstorrent 0000:07:00.0: FW log forwarding enabled
+[439672.375650] tenstorrent 0000:c4:00.0: FW log forwarding enabled
+[439672.375650] tenstorrent 0000:45:00.0: FW log forwarding enabled
+[439672.375720] tenstorrent 0000:81:00.0: DMA available, completions on vector 1
+[439672.375780] tenstorrent 0000:04:00.0: DMA available, completions on vector 1
+[439672.375781] tenstorrent 0000:43:00.0: DMA available, completions on vector 1
+[439672.375782] tenstorrent 0000:07:00.0: DMA available, completions on vector 1
+[439672.375783] tenstorrent 0000:01:00.0: DMA available, completions on vector 1
+[439672.375784] tenstorrent 0000:02:00.0: DMA available, completions on vector 1
+[439672.375784] tenstorrent 0000:c1:00.0: DMA available, completions on vector 1
+[439672.375784] tenstorrent 0000:c2:00.0: DMA available, completions on vector 1
+[439672.375785] tenstorrent 0000:c3:00.0: DMA available, completions on vector 1
+[439672.375787] tenstorrent 0000:c4:00.0: DMA available, completions on vector 1
+[439672.375790] tenstorrent 0000:45:00.0: DMA available, completions on vector 1
+[439672.391534] tenstorrent 0000:87:00.0: FW log forwarding enabled
+[439672.391668] tenstorrent 0000:87:00.0: DMA available, completions on vector 1
+[439672.491337] tenstorrent 0000:88:00.0: SMC: [00:00:00.037,000] <wrn> gddr: asic_location 8 outside gddrcal table (8 rows); CA seed/latch disabled
+[439672.573007] tenstorrent 0000:85:00.0: FW log forwarding enabled
+[439672.573142] tenstorrent 0000:85:00.0: DMA available, completions on vector 1
+[439673.338619] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.348005] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.348009] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.357662] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.366980] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.366983] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.375729] tenstorrent 0000:c8:00.0: SMC: [00:00:00.037,000] <wrn> gddr: asic_location 8 outside gddrcal table (8 rows); CA seed/latch disabled
+[439673.376328] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.386137] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.386141] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.395776] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.405099] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.405102] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.414716] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.424033] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.424036] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.433644] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.442937] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.442940] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.452556] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.461872] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.461875] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.471510] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.480848] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.480850] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.490497] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.499811] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.499814] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.509466] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.518784] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.518788] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.528417] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.537734] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.537737] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.547381] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.556730] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.556733] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.566388] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.575748] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.575752] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439673.585404] tenstorrent 0000:82:00.0: AER: aer_status: 0x00000001, aer_mask: 0x00000000
+[439673.594761] tenstorrent 0000:82:00.0:    [ 0] RxErr                  (First)
+[439673.594764] tenstorrent 0000:82:00.0: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+[439674.473193] tenstorrent 0000:05:00.0: FW log forwarding enabled
+[439674.473346] tenstorrent 0000:05:00.0: DMA available, completions on vector 1

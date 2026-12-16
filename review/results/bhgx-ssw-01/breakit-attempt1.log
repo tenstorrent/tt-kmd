@@ -1,0 +1,62 @@
+== T1: 8 processes, 32 in flight each, 3 s (queue holds 128)
+kv 1 19584 32 32 4 8 | 5.995 5717.3 9848 306121 31.1 34 1496.5 5348.7 1004 0/0
+  errno 16 (Device or resource busy): 1004
+kv 1 19584 32 32 4 8 | 1.284 1224.5 2295 65564 28.6 18 5232.3 5309.4 1009 0/0
+  errno 16 (Device or resource busy): 1009
+kv 1 19584 32 32 4 8 | 2.788 2658.4 4579 142338 31.1 17 2379.5 5208.5 1022 0/0
+  errno 16 (Device or resource busy): 1022
+kv 1 19584 32 32 4 8 | 0.823 784.9 1313 42025 32.0 17 5184.9 5207.4 1007 0/0
+  errno 16 (Device or resource busy): 1007
+kv 1 19584 32 32 4 8 | 0.823 785.3 1314 42047 32.0 17 5140.0 5198.2 1006 0/0
+  errno 16 (Device or resource busy): 1006
+kv 1 19584 32 32 4 8 | 1.230 1172.6 2047 62784 30.7 14 5112.9 5142.4 1015 0/0
+  errno 16 (Device or resource busy): 1015
+kv 1 19584 32 32 4 8 | 7.506 7158.4 12313 383278 31.1 9 2592.2 2658.1 0 0/0
+kv 1 19584 32 32 4 8 | 7.503 7155.6 12308 383129 31.1 9 2592.3 2657.8 0 0/0
+== T2: greedy fd (2 MiB descriptors, 64 in flight) against one 4 KiB write at a time
+seq 1 4096 1 1 1 8 | 0.000 0.1 26 26 1.0 0 38503.4 38536.7 0 0/0
+seq 1 2097152 1024 64 1 8 | 27.887 26594.9 1662 13297 8.0 1 38503.3 38525.8 0 0/0
+== T3: kill -9 mid-flight, 20 times, then verify
+kv 1 19584 32 1 4 8 | 1.395 1330.3 2289 71227 31.1 92 48.1 50.4 0 0/427584
+== T4: IRQ affinity of every tenstorrent vector changed 2000 times under load
+kv 1 19584 32 4 4 8 | 14.973 14279.8 24563 764574 31.1 18 165.4 177.1 0 0/0
+== T5: reset under load (../tools/reset --galaxy), then verify
+kv 1 19584 32 4 4 8 | 7.196 6862.5 11804 367437 31.1 9 164.1 166.3 1003 0/0
+  errno 19 (No such device): 1003
+tools/reset.c:500: Not resetting through IPMI, since device 7 could not be prepared
+resetting 32 devices with RESET_PCIE_LINK, then USER_RESET
+device 7: RESET_PCIE_LINK failed (result 1)
+dmabench: PIN_PAGES /dev/tenstorrent/5: No such device
+== T5 VERIFY FAILED (check the device number)
+== kernel messages during the run
+[439470.106033] tenstorrent 0000:02:00.0: DMA available, completions on vector 1
+[439470.212649] tenstorrent 0000:86:00.0: DMA available, completions on vector 1
+[439470.324669] tenstorrent 0000:47:00.0: DMA available, completions on vector 1
+[439470.494241] tenstorrent 0000:c5:00.0: DMA available, completions on vector 1
+[439470.494522] tenstorrent 0000:01:00.0: DMA available, completions on vector 1
+[439470.494536] tenstorrent 0000:05:00.0: DMA available, completions on vector 1
+[439470.494550] tenstorrent 0000:46:00.0: DMA available, completions on vector 1
+[439470.494549] tenstorrent 0000:07:00.0: DMA available, completions on vector 1
+[439470.494563] tenstorrent 0000:41:00.0: DMA available, completions on vector 1
+[439470.494568] tenstorrent 0000:44:00.0: DMA available, completions on vector 1
+[439470.494743] tenstorrent 0000:82:00.0: DMA available, completions on vector 1
+[439470.494746] tenstorrent 0000:85:00.0: DMA available, completions on vector 1
+[439470.495037] tenstorrent 0000:84:00.0: DMA available, completions on vector 1
+[439470.500653] tenstorrent 0000:c2:00.0: DMA available, completions on vector 1
+[439470.588642] tenstorrent 0000:06:00.0: DMA available, completions on vector 1
+[439470.618312] tenstorrent 0000:c6:00.0: DMA available, completions on vector 1
+[439470.618318] tenstorrent 0000:88:00.0: DMA available, completions on vector 1
+[439470.700809] tenstorrent 0000:c7:00.0: DMA available, completions on vector 1
+[439470.724745] tenstorrent 0000:c8:00.0: DMA available, completions on vector 1
+[439470.740667] tenstorrent 0000:87:00.0: DMA available, completions on vector 1
+[439470.764747] tenstorrent 0000:48:00.0: DMA available, completions on vector 1
+[439470.780673] tenstorrent 0000:83:00.0: DMA available, completions on vector 1
+[439471.348827] tenstorrent 0000:03:00.0: DMA available, completions on vector 1
+[439471.460112] tenstorrent 0000:c3:00.0: DMA available, completions on vector 1
+[439471.460124] tenstorrent 0000:42:00.0: DMA available, completions on vector 1
+[439471.508927] tenstorrent 0000:45:00.0: DMA available, completions on vector 1
+[439471.516642] tenstorrent 0000:c1:00.0: DMA available, completions on vector 1
+[439471.585881] tenstorrent 0000:04:00.0: DMA available, completions on vector 1
+[439471.585913] tenstorrent 0000:43:00.0: DMA available, completions on vector 1
+[439471.612739] tenstorrent 0000:c4:00.0: DMA available, completions on vector 1
+[439471.692791] tenstorrent 0000:81:00.0: DMA available, completions on vector 1

@@ -572,9 +572,25 @@ static int tenstorrent_resume(struct device *dev) {
 
 	ok = tt_dev->dev_class->init_hardware(tt_dev);
 
-	// Suspend invalidates the saved state.
-	if (ok)
+	if (ok) {
+		// Suspend invalidates the saved state.
 		pci_save_state(pdev);
+
+		// The card may have lost power while suspended, and firmware then
+		// restarts in its default power state, with every domain on.  Send
+		// the vote again, as probe does.  Suspend doesn't bump reset_gen,
+		// so fds that were open across it still count.
+		if (power_policy) {
+			int r;
+
+			down_read(&tt_dev->reset_rwsem);
+			r = tenstorrent_update_power_state(tt_dev);
+			up_read(&tt_dev->reset_rwsem);
+
+			if (r < 0)
+				dev_warn(dev, "Failed to set power state after resume: %d\n", r);
+		}
+	}
 
 	return ok ? 0 : -EIO;
 }

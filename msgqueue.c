@@ -17,15 +17,25 @@
 // the request written at REQ_WPTR == n is the one read at RES_RPTR == n.  The
 // push and pop below report that position (the "sequence") so a caller can
 // match a response to its own request rather than take whichever response
-// comes next.  The KMD is the only producer on this queue (UMD uses its own).
-static int arc_msg_push_seq(struct tenstorrent_device *tt_dev, const struct arc_msg *msg, u32 queue_base,
+// comes next.  Both are non-blocking: they return 0, -EAGAIN when the request
+// ring is full (push) or no response is ready (pop), or another negative errno
+// on a hardware access error.  Caller holds arc_msg_mutex.
+//
+// The KMD and firmware's debug shell (tt_shell.c) are the only producers on
+// this queue; UMD uses its own.  The shell pushes a request and pops one
+// response, so positions stay matched.  If it pushes while a KMD request is
+// unanswered, it pops the KMD's response and the KMD times out, rather than
+// take the shell's response as its own.
+static int arc_msg_try_push(struct tenstorrent_device *tt_dev, const struct arc_msg *msg, u32 queue_base,
 			    u32 num_entries, u32 *seq)
 {
 	const struct tenstorrent_device_class *cls = tt_dev->dev_class;
 	u32 request_base = queue_base + ARC_MSG_QUEUE_HEADER_SIZE;
 	u32 wptr;
 	u32 rptr;
+	u32 res_wptr;
 	u32 num_occupied;
+	u32 unanswered;
 	u32 slot;
 	u32 req_offset;
 	int i;
@@ -50,6 +60,25 @@ static int arc_msg_push_seq(struct tenstorrent_device *tt_dev, const struct arc_
 	if (num_occupied >= num_entries)
 		return -EAGAIN;
 
+	if (cls->csm_read32(tt_dev, ARC_MSG_QUEUE_RES_WPTR(queue_base), &res_wptr) != 0)
+		return -EIO;
+
+	if (res_wptr == U32_MAX) {
+		dev_err(&tt_dev->pdev->dev, "ARC queue RES_WPTR read returned all-1s; device gone?\n");
+		return -EIO;
+	}
+
+	// Matching by position needs one response per request.  Requests not
+	// yet answered are those still in the ring (fewer than num_entries, by
+	// the check above) plus at most one firmware is handling.  More than
+	// num_entries means firmware posted responses no request asked for.
+	unanswered = (wptr - res_wptr) % (2 * num_entries);
+	if (unanswered > num_entries) {
+		dev_err(&tt_dev->pdev->dev, "ARC queue has more responses than requests (REQ_WPTR %u, RES_WPTR %u)\n",
+			wptr, res_wptr);
+		return -EIO;
+	}
+
 	*seq = wptr;
 	slot = wptr % num_entries;
 	req_offset = slot * sizeof(struct arc_msg);
@@ -68,14 +97,7 @@ static int arc_msg_push_seq(struct tenstorrent_device *tt_dev, const struct arc_
 	return 0;
 }
 
-int arc_msg_try_push(struct tenstorrent_device *tt_dev, const struct arc_msg *msg, u32 queue_base, u32 num_entries)
-{
-	u32 seq;
-
-	return arc_msg_push_seq(tt_dev, msg, queue_base, num_entries, &seq);
-}
-
-static int arc_msg_pop_seq(struct tenstorrent_device *tt_dev, struct arc_msg *msg, u32 queue_base,
+static int arc_msg_try_pop(struct tenstorrent_device *tt_dev, struct arc_msg *msg, u32 queue_base,
 			   u32 num_entries, u32 *seq)
 {
 	const struct tenstorrent_device_class *cls = tt_dev->dev_class;
@@ -142,13 +164,6 @@ static void arc_msg_ring(struct tenstorrent_device *tt_dev)
 	tt_dev->dev_class->arc_msg_trigger(tt_dev);
 }
 
-int arc_msg_try_pop(struct tenstorrent_device *tt_dev, struct arc_msg *msg, u32 queue_base, u32 num_entries)
-{
-	u32 seq;
-
-	return arc_msg_pop_seq(tt_dev, msg, queue_base, num_entries, &seq);
-}
-
 // A response nobody is waiting for: its sender timed out before firmware
 // answered.  (An abandoned user message is still collected and dropped by
 // arc_msg_deliver, so it never lands here.)
@@ -177,7 +192,7 @@ static int arc_msg_drain_stale(struct tenstorrent_device *tt_dev, u32 queue_base
 	int ret;
 
 	for (i = 0; i <= 2 * num_entries + 1; i++) {
-		ret = arc_msg_pop_seq(tt_dev, &stale, queue_base, num_entries, &seq);
+		ret = arc_msg_try_pop(tt_dev, &stale, queue_base, num_entries, &seq);
 		if (ret == -EAGAIN)
 			return 0;
 		if (ret != 0)
@@ -204,40 +219,40 @@ static int arc_msg_collect(struct tenstorrent_device *tt_dev, struct arc_msg *re
 	int ret;
 
 	for (;;) {
-		ret = arc_msg_pop_seq(tt_dev, &r, queue_base, num_entries, &got);
-		if (ret == 0) {
-			if (got == seq) {
-				*resp = r;
-				return 0;
-			}
+		ret = arc_msg_try_pop(tt_dev, &r, queue_base, num_entries, &got);
+		if (ret == -EAGAIN) {
+			if (!wait)
+				return -EAGAIN;
 
-			// Only the requests unanswered when ours was pushed can
-			// come first, and there are at most num_entries of them.
-			if (++discarded > num_entries) {
-				dev_err(&tt_dev->pdev->dev, "ARC response %u never arrives; pointers corrupt?\n", seq);
-				return -EIO;
-			}
+			if (time_after(jiffies, deadline))
+				return -ETIMEDOUT;
 
-			arc_msg_discard(tt_dev, got, &r);
-
-			// Firmware takes no request while the response ring is
-			// full and only looks again when rung.  Ours may be
-			// waiting behind that, so ring now that a slot is free
-			// (directly: the test hook only delays the ring at push).
-			tt_dev->dev_class->arc_msg_trigger(tt_dev);
+			usleep_range(100, 200);
 			continue;
 		}
 
-		if (ret != -EAGAIN)
+		if (ret != 0)
 			return ret;
 
-		if (!wait)
-			return -EAGAIN;
+		if (got == seq) {
+			*resp = r;
+			return 0;
+		}
 
-		if (time_after(jiffies, deadline))
-			return -ETIMEDOUT;
+		// Only the requests unanswered when ours was pushed can come
+		// first, and there are at most num_entries of them.
+		if (++discarded > num_entries) {
+			dev_err(&tt_dev->pdev->dev, "ARC response %u never arrives; pointers corrupt?\n", seq);
+			return -EIO;
+		}
 
-		usleep_range(100, 200);
+		arc_msg_discard(tt_dev, got, &r);
+
+		// Firmware takes no request while the response ring is full and
+		// only looks again when rung.  Ours may be waiting behind that,
+		// so ring now that a slot is free (directly: the test hook only
+		// delays the ring at push).
+		tt_dev->dev_class->arc_msg_trigger(tt_dev);
 	}
 }
 
@@ -305,7 +320,7 @@ int arc_msg_send_sync(struct tenstorrent_device *tt_dev, struct arc_msg *msg)
 	if (ret != 0)
 		goto out;
 
-	ret = arc_msg_push_seq(tt_dev, msg, queue_base, num_entries, &seq);
+	ret = arc_msg_try_push(tt_dev, msg, queue_base, num_entries, &seq);
 	if (ret != 0)
 		goto out;
 
@@ -367,7 +382,7 @@ int arc_msg_pump(struct tenstorrent_device *tt_dev)
 
 		ret = arc_msg_drain_stale(tt_dev, queue_base, num_entries);
 		if (ret == 0)
-			ret = arc_msg_push_seq(tt_dev, &next->arc_msg.buf, queue_base, num_entries, &seq);
+			ret = arc_msg_try_push(tt_dev, &next->arc_msg.buf, queue_base, num_entries, &seq);
 		if (ret == -EAGAIN)
 			return 0;
 

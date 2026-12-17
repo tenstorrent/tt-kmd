@@ -32,7 +32,6 @@
 #include "memory.h"
 #include "module.h"
 #include "tlb.h"
-#include "uring_compat.h"
 
 #define TT_POWER_FLAG_ALL 0x7FFF
 
@@ -44,9 +43,6 @@ static long tt_cdev_ioctl(struct file *, unsigned int, unsigned long);
 static int tt_cdev_mmap(struct file *, struct vm_area_struct *);
 static int tt_cdev_open(struct inode *, struct file *);
 static int tt_cdev_release(struct inode *, struct file *);
-#if TT_HAVE_URING_CMD
-static int tt_cdev_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags);
-#endif
 
 static struct file_operations chardev_fops = {
 	.owner = THIS_MODULE,
@@ -54,9 +50,6 @@ static struct file_operations chardev_fops = {
 	.mmap = tt_cdev_mmap,
 	.open = tt_cdev_open,
 	.release = tt_cdev_release,
-#if TT_HAVE_URING_CMD
-	.uring_cmd = tt_cdev_uring_cmd,
-#endif
 };
 
 int init_char_driver(unsigned int max_devices)
@@ -168,6 +161,8 @@ static long ioctl_get_device_info(struct chardev_private *priv,
 	out.pci_domain = pci_domain_nr(pdev->bus);
 	if (!dev_is_dma_coherent(&priv->device->pdev->dev))
 		out.flags |= TENSTORRENT_DEVICE_INFO_DMA_NONCOHERENT;
+	if (priv->device->dev_class->dma_available && priv->device->dev_class->dma_available(priv->device))
+		out.flags |= TENSTORRENT_DEVICE_INFO_DMA_WRITE;
 
 	if (clear_user(&arg->out, in.output_size_bytes) != 0)
 		return -EFAULT;
@@ -1130,6 +1125,17 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_noc_write(priv, (struct tenstorrent_noc_io __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_DMA_WRITE:
+			ret = tt_dev->dev_class->dma_write ?
+				tt_dev->dev_class->dma_write(priv, (struct tenstorrent_dma_write __user *)arg) :
+				-EOPNOTSUPP;
+			break;
+
+		case TENSTORRENT_IOCTL_DMA_WRITE_XY:
+			ret = tt_dev->dev_class->dma_write_xy ?
+				tt_dev->dev_class->dma_write_xy(priv, (void __user *)arg) : -EOPNOTSUPP;
+			break;
+
 		default:
 			ret = -EINVAL;
 			break;
@@ -1143,45 +1149,6 @@ out:
 
 	return ret;
 }
-
-#if TT_HAVE_URING_CMD
-// io_uring commands follow the ioctl rules: the fd must be current, and the
-// device not removed or mid-reset.
-static int tt_cdev_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
-{
-	struct chardev_private *priv = cmd->file->private_data;
-	struct tenstorrent_device *tt_dev = priv->device;
-	const struct tenstorrent_dma_write *payload;
-	struct tenstorrent_dma_write args;
-	int ret;
-
-	if (cmd->cmd_op != TENSTORRENT_URING_CMD_DMA_WRITE)
-		return -EINVAL;
-
-	// The SQE may still be writable by user space; read it once.
-	payload = tt_uring_cmd_payload(cmd, struct tenstorrent_dma_write);
-	args.descs = READ_ONCE(payload->descs);
-	args.count = READ_ONCE(payload->count);
-	args.flags = READ_ONCE(payload->flags);
-
-	// A reset can hold reset_rwsem for a long time. Don't block the
-	// submitting task on it: io_uring retries from a worker, which may block.
-	if (issue_flags & IO_URING_F_NONBLOCK) {
-		if (!down_read_trylock(&tt_dev->reset_rwsem))
-			return -EAGAIN;
-	} else {
-		down_read(&tt_dev->reset_rwsem);
-	}
-
-	ret = tt_cdev_ioctl_check(priv, cmd->cmd_op);
-	if (ret == 0)
-		ret = tt_dev->dev_class->dma_write ? tt_dev->dev_class->dma_write(priv, cmd, &args)
-						   : -EOPNOTSUPP;
-
-	up_read(&tt_dev->reset_rwsem);
-	return ret;
-}
-#endif
 
 static int tt_cdev_mmap(struct file *file, struct vm_area_struct *vma)
 {

@@ -1174,6 +1174,13 @@ long ioctl_free_tlb(struct chardev_private *priv, struct tenstorrent_free_tlb __
 		goto unlock;
 	}
 
+	// The fd's DMA may be writing through any of its windows. Submission
+	// checks windows and counts the request under tlb_mutex.
+	if (atomic_read(&priv->dma_inflight) != 0) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
 	mutex_lock(&priv->vma_lock);
 	list_for_each_entry(mmap_vma, &priv->vma_list, list) {
 		if (mmap_vma->type == TT_VMA_TLB && mmap_vma->tlb.id == in.id) {
@@ -1209,10 +1216,12 @@ long ioctl_configure_tlb(struct chardev_private *priv,
 	// cannot be freed (and reallocated to another fd) in between.
 	mutex_lock(&priv->tlb_mutex);
 
-	if (test_bit(in.id, priv->tlbs))
-		ret = tenstorrent_device_configure_tlb(tt_dev, in.id, &in.config);
-	else
+	if (!test_bit(in.id, priv->tlbs))
 		ret = -EPERM;
+	else if (atomic_read(&priv->dma_inflight) != 0)
+		ret = -EBUSY;	// As in FREE_TLB
+	else
+		ret = tenstorrent_device_configure_tlb(tt_dev, in.id, &in.config);
 
 	mutex_unlock(&priv->tlb_mutex);
 	return ret;

@@ -67,6 +67,8 @@ struct tenstorrent_get_device_info_out {
 // Pinned cacheable user memory (PIN_PAGES, hugepages) is then unsafe for device<->host data without
 // explicit cache maintenance; ALLOCATE_DMA_BUF memory is mapped uncached and stays coherent.
 #define TENSTORRENT_DEVICE_INFO_DMA_NONCOHERENT 1
+// TENSTORRENT_IOCTL_DMA_WRITE is available on this device now.
+#define TENSTORRENT_DEVICE_INFO_DMA_WRITE 2
 
 struct tenstorrent_get_device_info {
 	struct tenstorrent_get_device_info_in in;
@@ -574,94 +576,120 @@ struct tenstorrent_noc_io {
 };
 
 /**
- * TENSTORRENT_URING_CMD_DMA_WRITE - Host-to-device DMA (Blackhole)
+ * TENSTORRENT_IOCTL_DMA_WRITE - Host-to-device DMA (Blackhole)
  *
- * An io_uring command, not an ioctl: an IORING_OP_URING_CMD SQE on a device
- * fd, with cmd_op TENSTORRENT_URING_CMD_DMA_WRITE and a struct
- * tenstorrent_dma_write in the command area (a plain 64-byte SQE is enough).
- * Needs Linux 6.6 or newer.
+ * Copies from host memory to the device through TLB windows the caller owns.
+ * One call is one engine chain, one element per descriptor. The call blocks
+ * until every descriptor has been written or the chain has failed. It is not
+ * interruptible and never returns -EINTR, as a chain that has started can't be
+ * restarted; the driver's timeout bounds the wait.
  *
- * Requests from every fd on a chip share one FIFO and run in submission order.
- * Each SQE becomes one engine chain, one element per descriptor. Descriptors
- * are never split, merged or reordered; a request that can't run as given is
- * rejected.
+ * Windows. Each descriptor names a destination window by its id, as
+ * ALLOCATE_TLB on this fd returned it, and an offset into it. The caller
+ * configures those windows with CONFIGURE_TLB beforehand (endpoint, address,
+ * ordering, static VC) and must leave them alone during the call; the driver
+ * programs none of them. A descriptor can't cross the end of its window.
  *
- * The driver holds TENSTORRENT_DMA_WINDOWS TLB windows of
- * TENSTORRENT_DMA_WINDOW_SIZE for DMA and binds one to each region a request
- * touches. A region is an endpoint (x, y, noc) plus one window-sized,
- * window-aligned address range.
+ * @work_tlb is one more 2M window of this fd, named by no descriptor, which
+ * the driver reprograms on every call for the engine's own use. Its
+ * configuration afterwards is unspecified.
  *
- * Each SQE gets one CQE. res is 0 once the engine has issued every write in
- * the chain. Otherwise it is one of the following; when more than one applies,
- * which one is reported is not defined.
- * - -EINVAL: an unknown cmd_op; a non-zero flags or reserved field; count
- *   outside 1..TENSTORRENT_DMA_MAX_DESCS; a descriptor of size 0; or a source
- *   outside the fd's PIN_PAGES ranges and ALLOCATE_DMA_BUF buffers.
- * - -ENOSPC: the request doesn't fit the DMA windows: its descriptors touch
- *   more than TENSTORRENT_DMA_WINDOWS regions, or one crosses a
- *   TENSTORRENT_DMA_WINDOW_SIZE boundary.
- * - -EFAULT: the descriptor array can't be read.
+ * Calls on one fd run in the order they were made. Nothing is promised
+ * between fds. Several threads or processes may call at once; the device runs
+ * one chain at a time. Descriptors are never split, merged or reordered.
+ *
+ * While an fd has a call in progress, FREE_TLB, CONFIGURE_TLB and UNPIN_PAGES
+ * on that fd fail with -EBUSY.
+ *
+ * TENSTORRENT_DEVICE_INFO_DMA_WRITE in GET_DEVICE_INFO's flags says whether
+ * the device can do this now.
+ *
+ * Returns 0 once the engine has issued every write in the chain. Otherwise:
+ * - -EINVAL: a wrong argsz; a non-zero flags or reserved; count outside
+ *   1..TENSTORRENT_DMA_MAX_DESCS; a work_tlb that is not a 2M window of this
+ *   fd; or a descriptor with size 0, with a tlb_id that is not a window of
+ *   this fd or is work_tlb, or with offset + size past the end of its window.
+ * - -EFAULT: the request or the descriptor array can't be read, or a
+ *   descriptor's host_addr and size are not inside one of the fd's PIN_PAGES
+ *   ranges or ALLOCATE_DMA_BUF buffers.
  * - -ENOMEM: no memory for the request.
- * - -EBUSY: TENSTORRENT_DMA_MAX_QUEUED requests from all fds are already
- *   waiting on the chip; retry once some have completed.
- * - -EOPNOTSUPP: not a Blackhole, kernel older than 6.6, or firmware that keeps
- *   HDMA channel 1; also whenever DMA is off, as after a channel that wouldn't
- *   stop.
- * - -ENODEV: the fd is stale, the device has been reset and is not initialized
- *   again yet, or a reset or removal failed the request.
- * - -ETIMEDOUT or -EIO: the chain timed out (2 s plus 1 ms per MiB, at most
- *   10 s) or the engine aborted it; the channel is reset and the queue moves
- *   on. If the channel won't stop, DMA stays off until the device is reset,
- *   the requests still waiting fail with the same error, and the failed
- *   request stays counted as in flight for its fd.
+ * - -EOPNOTSUPP: DMA is not available on this device.
+ * - -ENODEV: the fd is stale, or the device was reset or removed before or
+ *   during the call.
+ * - -ETIMEDOUT or -EIO: the engine did not finish in time or aborted the
+ *   chain. Descriptors before the failure may have been written.
  *
- * Destinations are not checked, as with TLB windows: the source check keeps
- * the engine from reading memory the fd doesn't own, but fds aren't isolated
- * from each other's writes.
- *
- * The descriptor array must stay valid until the CQE. UNPIN_PAGES fails with
- * -EBUSY while the fd that pinned the range has DMA queued or running. Closing
- * the fd lets queued requests finish, as io_uring holds the file until then.
+ * When a descriptor is at fault, @error_index is its index; nothing has been
+ * written to the device in that case.
  */
-#define TENSTORRENT_URING_CMD_DMA_WRITE	_IO(TENSTORRENT_IOCTL_MAGIC, 32)
+#define TENSTORRENT_IOCTL_DMA_WRITE	_IO(TENSTORRENT_IOCTL_MAGIC, 32)
 
-#define TENSTORRENT_DMA_WINDOWS		8
-#define TENSTORRENT_DMA_WINDOW_SIZE	(1U << 21)
+/* The driver accepts at least this many descriptors in one call. */
 #define TENSTORRENT_DMA_MAX_DESCS	1024
-#define TENSTORRENT_DMA_MAX_QUEUED	128	/* Waiting per chip, besides the running one */
 
 /**
  * struct tenstorrent_dma_desc - one contiguous host-to-device copy
- * @src: Source IOVA (or physical address without an IOMMU), as PIN_PAGES or
- *       ALLOCATE_DMA_BUF returned it, plus an offset.
- * @addr: Destination address at the NOC endpoint.
- * @size: Bytes to copy, not 0. [addr, addr + size) must not cross a
- *        TENSTORRENT_DMA_WINDOW_SIZE boundary.
- * @x: Destination X coordinate.
- * @y: Destination Y coordinate.
- * @noc: NOC to use.
- * @reserved: Must be 0.
+ * @host_addr: Source IOVA (or physical address without an IOMMU), as PIN_PAGES
+ *             or ALLOCATE_DMA_BUF returned it, plus an offset.
+ * @offset: Destination, as an offset into window @tlb_id.
+ * @size: Bytes to copy, not 0. @offset + @size must fit in the window.
+ * @tlb_id: Destination window.
  */
 struct tenstorrent_dma_desc {
-	__u64 src;
-	__u64 addr;
+	__u64 host_addr;
+	__u64 offset;
 	__u32 size;
-	__u16 x;
-	__u16 y;
-	__u8 noc;
-	__u8 reserved[7];
+	__u32 tlb_id;
 };
 
 /**
- * struct tenstorrent_dma_write - TENSTORRENT_URING_CMD_DMA_WRITE payload
+ * struct tenstorrent_dma_write - TENSTORRENT_IOCTL_DMA_WRITE argument
+ * @argsz: Must be sizeof(struct tenstorrent_dma_write).
+ * @flags: Must be 0.
  * @descs: User pointer to an array of struct tenstorrent_dma_desc.
  * @count: Number of descriptors, 1..TENSTORRENT_DMA_MAX_DESCS.
- * @flags: Must be 0.
+ * @work_tlb: A 2M window of this fd for the driver's use.
+ * @error_index: OUT: the descriptor at fault, when one is.
+ * @reserved: Must be 0.
  */
 struct tenstorrent_dma_write {
+	__u32 argsz;
+	__u32 flags;
 	__u64 descs;
 	__u32 count;
+	__u32 work_tlb;
+	__u32 error_index;
+	__u32 reserved;
+};
+
+/*
+ * EXPERIMENT, not proposed uAPI: TENSTORRENT_IOCTL_DMA_WRITE_XY.
+ *
+ * As DMA_WRITE, but descriptors name NOC destinations and everything goes
+ * through one 2M window of the caller, @data_tlb. The driver puts elements in
+ * the engine's list that rewrite that window's configuration register
+ * whenever the destination's endpoint or 2M region changes, so one chain can
+ * reach any number of regions. Exists to find out whether the engine's write
+ * to the register is ordered against the data on either side of it.
+ */
+#define TENSTORRENT_IOCTL_DMA_WRITE_XY	_IO(TENSTORRENT_IOCTL_MAGIC, 33)
+
+struct tenstorrent_dma_desc_xy {
+	__u64 host_addr;
+	__u64 noc_addr;
+	__u32 size;
+	__u16 x;
+	__u16 y;
+};
+
+struct tenstorrent_dma_write_xy {
+	__u32 argsz;
 	__u32 flags;
+	__u64 descs;
+	__u32 count;
+	__u32 data_tlb;
+	__u32 work_tlb;
+	__u32 retargets;	/* OUT: configuration writes the chain carried */
 };
 
 #endif

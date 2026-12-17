@@ -107,7 +107,8 @@ struct tenstorrent_device {
 };
 
 struct tlb_descriptor;
-struct io_uring_cmd;
+struct chardev_private;
+struct tenstorrent_dma_write;
 
 struct tenstorrent_device_class {
 	const char *name;
@@ -148,11 +149,14 @@ struct tenstorrent_device_class {
 	void (*interrupt)(struct tenstorrent_device *ttdev, unsigned int vector);
 	// Most interrupt vectors to ask for; 0 means one. Fewer may be granted.
 	unsigned int max_msi_vectors;
-	// Optional. Queue a TENSTORRENT_URING_CMD_DMA_WRITE. Called with
-	// reset_rwsem held shared on a current fd. Returns -EIOCBQUEUED once the
-	// request is queued, or an errno for its CQE.
-	int (*dma_write)(struct chardev_private *priv, struct io_uring_cmd *cmd,
-			 const struct tenstorrent_dma_write *args);
+	// Optional. TENSTORRENT_IOCTL_DMA_WRITE. Called with reset_rwsem held
+	// shared on a current fd and returns with it held, but drops it to
+	// sleep.
+	long (*dma_write)(struct chardev_private *priv, struct tenstorrent_dma_write __user *arg);
+	// Experiment: as dma_write, with the engine retargeting one data window itself.
+	long (*dma_write_xy)(struct chardev_private *priv, void __user *arg);
+	// Optional. Whether dma_write can work now.
+	bool (*dma_available)(struct tenstorrent_device *ttdev);
 	// Optional. Stop DMA and fail every queued request with -ENODEV, before
 	// a reset, suspend or removal. Called with reset_rwsem held for write;
 	// reachable says whether the hardware may be touched.

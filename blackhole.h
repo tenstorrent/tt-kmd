@@ -35,6 +35,7 @@ struct tenstorrent_noc_tlb_config;
 
 int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
 			       struct tenstorrent_noc_tlb_config *config);
+void blackhole_tlb_2M_image(const struct tenstorrent_noc_tlb_config *config, __le32 words[3]);
 bool blackhole_detect_pcie_noc_x(struct blackhole_device *bh, u32 *noc_x);
 int blackhole_read_fw_active_config(struct blackhole_device *bh, u32 *value);
 

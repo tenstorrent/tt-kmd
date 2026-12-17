@@ -7,14 +7,14 @@
 // The engine runs in linked-list mode. Its list lives in host memory that the
 // driver allocates, and the engine reads it through a 2M TLB window pointed at
 // the chip's own PCIe tile, at NOC address (0 << 58) | IOVA, which bypasses the
-// outbound iATU. Data goes out through TENSTORRENT_DMA_WINDOWS more 2M windows,
-// each bound to one region (endpoint plus 2M-aligned range) of a request.
+// outbound iATU. That window is the caller's work_tlb, programmed when its
+// chain starts. Data goes out through windows the caller owns and has
+// configured; the driver programs none of them.
 //
-// Requests from every fd share one FIFO and run one at a time, in order: each
-// is one chain, with one list element per descriptor. The engine's stop or
-// abort MSI ends the chain, on vector 1 when the device got two vectors and on
-// vector 0 otherwise. The handler starts the next chain and posts the CQE from
-// task context, as io_uring_cmd_done() can't be called from an interrupt.
+// TENSTORRENT_IOCTL_DMA_WRITE blocks. Requests from every fd share one FIFO
+// and run one at a time: each is one chain, with one list element per
+// descriptor. The engine's stop or abort MSI ends the chain; the handler wakes
+// the caller and starts the next chain.
 
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -31,7 +31,7 @@
 #include "blackhole_dma.h"
 #include "chardev_private.h"
 #include "memory.h"
-#include "uring_compat.h"
+#include "tlb.h"
 
 // One element of the engine's linked list (DesignWare HDMA v0 layout).
 struct bh_hdma_lli {
@@ -46,15 +46,33 @@ struct bh_hdma_lli {
 // Room for a full request plus the element that ends the chain. A coherent
 // buffer is aligned to its size when that is a power of two, so the list never
 // crosses a 2M boundary and one window covers it.
-#define BH_DMA_LIST_SIZE SZ_32K
+//
+// Experiment (DMA_WRITE_XY): a chain may also carry one retarget per
+// descriptor, each up to three elements, and the register words they write,
+// which sit at BH_DMA_IMG_OFFSET in the same buffer.
+#define BH_DMA_LIST_SIZE SZ_256K
+#define BH_DMA_IMG_OFFSET SZ_128K
+#define BH_DMA_IMG_SIZE 12
 
-static_assert((TENSTORRENT_DMA_MAX_DESCS + 1) * sizeof(struct bh_hdma_lli) <= BH_DMA_LIST_SIZE);
-static_assert(BH_DMA_LIST_SIZE <= TENSTORRENT_DMA_WINDOW_SIZE);
+static_assert((4 * TENSTORRENT_DMA_MAX_DESCS + 1) * sizeof(struct bh_hdma_lli) <= BH_DMA_IMG_OFFSET);
+static_assert(BH_DMA_IMG_OFFSET + TENSTORRENT_DMA_MAX_DESCS * BH_DMA_IMG_SIZE <= BH_DMA_LIST_SIZE);
 
-#define DMA_WINDOW_MASK ((u64)TENSTORRENT_DMA_WINDOW_SIZE - 1)
+// Engine (AXI) address of 2M window i's configuration register.
+#define TLB_CFG_AXI_ADDR(i) (0x1FC00000ull + (u64)(i) * BH_DMA_IMG_SIZE)
 
-// Engine (AXI) address of 2M window i.
-#define TLB_2M_AXI_ADDR(i) ((u64)(i) * TENSTORRENT_DMA_WINDOW_SIZE)
+// Experiment: how the engine writes a window's configuration. 12: one
+// 12-byte element. 4: three 4-byte elements.
+static unsigned int dma_cfg_elem_bytes = 12;
+module_param(dma_cfg_elem_bytes, uint, 0644);
+#define DMA_WINDOW_MASK ((u64)SZ_2M - 1)
+
+#define DMA_WINDOW_SIZE SZ_2M
+
+// Engine (AXI) address of the BAR4 (4G) windows. 0 refuses 4G windows: the
+// address is unconfirmed, so it has to be given to try them.
+static unsigned long long dma_4g_base;
+module_param(dma_4g_base, ullong, 0644);
+MODULE_PARM_DESC(dma_4g_base, "Engine address of the 4G TLB windows for DMA_WRITE (0 = refuse 4G windows)");
 
 // HDMA read channel 1 registers, in BAR2.
 #define HDMA_RDCH1		0x300
@@ -107,11 +125,10 @@ static_assert(BH_DMA_LIST_SIZE <= TENSTORRENT_DMA_WINDOW_SIZE);
 // How long a channel reset waits for a stopped chain to drain.
 #define HDMA_STOP_TIMEOUT_US	100
 
-// Timeout for one chain: 2 s plus 1 ms per MiB, at most 10 s. The size is
-// the caller's claim, so the cap keeps one hung chain from holding the engine
-// for long.
+// Timeout for one chain: 2 s plus four times what the bytes take at the
+// link's nominal rate.
 #define DMA_TIMEOUT_BASE_MS	2000
-#define DMA_TIMEOUT_MAX_MS	10000
+#define DMA_TIMEOUT_SLACK	4
 
 // TAG_FW_ACTIVE_CONFIG_0 bit: firmware uses only HDMA channel 0, keeps its
 // PF_DEPTH fixed, and leaves channel 1 to the host.
@@ -119,40 +136,29 @@ static_assert(BH_DMA_LIST_SIZE <= TENSTORRENT_DMA_WINDOW_SIZE);
 
 struct bh_dma_request {
 	struct list_head node;		// In bh_dma.queue
-	struct io_uring_cmd *cmd;
-	struct chardev_private *priv;	// Submitter; io_uring holds its file until the CQE
-	int result;			// CQE res, set when the request ends
+	struct completion done;		// The submitter sleeps on this and then frees the request
+	struct chardev_private *priv;	// Submitter; inside the ioctl until done
+	int result;			// Set before done
 	u64 bytes;
-	u32 count;
-	u32 nregions;
-	struct tenstorrent_noc_tlb_config region[TENSTORRENT_DMA_WINDOWS];
+	u32 count;			// List elements
+	u32 work_tlb;			// The submitter's 2M window for the list
+	u32 nimg;			// Register images the list's retargets read
+	__le32 (*img)[3];
 	struct bh_hdma_lli lli[];	// One data element per descriptor
 };
 
-#if TT_HAVE_URING_CMD
 static void dma_timeout_work(struct work_struct *work);
-#endif
 
-// Take the DMA windows out of the pool and allocate the list. Failing to
-// allocate the list leaves DMA unavailable but is not fatal for the device.
-void bh_dma_init(struct blackhole_device *bh, unsigned int first_tlb)
+// Allocate the list. Failing to leaves DMA unavailable but is not fatal for
+// the device. No TLB window is taken: callers bring their own.
+void bh_dma_init(struct blackhole_device *bh)
 {
 	struct tenstorrent_device *tt_dev = &bh->tt;
 	struct bh_dma *dma = &bh->dma;
-	unsigned int i;
 
 	spin_lock_init(&dma->lock);
 	INIT_LIST_HEAD(&dma->queue);
-#if TT_HAVE_URING_CMD
 	INIT_DELAYED_WORK(&dma->timeout_work, dma_timeout_work);
-#endif
-
-	for (i = 0; i < TENSTORRENT_DMA_WINDOWS; i++)
-		dma->data_tlb[i] = first_tlb + i;
-	dma->list_tlb = first_tlb + TENSTORRENT_DMA_WINDOWS;
-
-	for (i = 0; i < BH_DMA_TLB_COUNT; i++)
-		set_bit(first_tlb + i, tt_dev->tlbs);
 
 	if (!tt_dev->dma_capable)
 		return;
@@ -161,8 +167,6 @@ void bh_dma_init(struct blackhole_device *bh, unsigned int first_tlb)
 	if (!dma->list)
 		dev_warn(&tt_dev->pdev->dev, "Can't allocate the DMA list; DMA is unavailable\n");
 }
-
-#if TT_HAVE_URING_CMD
 
 static void __iomem *hdma_reg(struct blackhole_device *bh, u32 reg)
 {
@@ -189,6 +193,20 @@ static void hdma_setup_channel(struct blackhole_device *bh)
 	hdma_write(bh, HDMA_ELEM_PF, bh->dma.pf_depth);
 	hdma_write(bh, HDMA_INT_SETUP, HDMA_INT_SETUP_VALUE);
 	hdma_write(bh, HDMA_CONTROL1, HDMA_CONTROL1_LLEN);
+}
+
+// Nominal payload rate of a link, in bytes per ms, from its LNKSTA.
+static u64 dma_link_bytes_per_ms(u16 lnksta)
+{
+	// MB/s per lane for Gen1 to Gen6, after line coding.
+	static const u32 lane_mbps[] = { 250, 500, 985, 1969, 3938, 7563 };
+	u32 speed = FIELD_GET(PCI_EXP_LNKSTA_CLS, lnksta);
+	u32 width = FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta);
+
+	speed = clamp_t(u32, speed, 1, ARRAY_SIZE(lane_mbps));
+	width = max(width, 1u);
+
+	return (u64)lane_mbps[speed - 1] * width * 1000;
 }
 
 static bool hdma_running(struct blackhole_device *bh)
@@ -222,9 +240,9 @@ void bh_dma_enable(struct blackhole_device *bh)
 {
 	struct tenstorrent_device *tt_dev = &bh->tt;
 	struct bh_dma *dma = &bh->dma;
-	struct tenstorrent_noc_tlb_config config = { 0 };
 	struct device *dev = &tt_dev->pdev->dev;
 	u32 active_config;
+	u16 lnksta;
 	u32 pf_depth;
 	u32 pcie_x;
 	bool stuck;
@@ -274,12 +292,11 @@ void bh_dma_enable(struct blackhole_device *bh)
 		return;
 	}
 
-	// The list window reaches host memory at its IOVA, bypassing the iATU.
-	config.addr = dma->list_iova & ~DMA_WINDOW_MASK;
-	config.x_end = pcie_x;
-	config.y_end = 0;
-	blackhole_configure_tlb_2M(bh, dma->list_tlb, &config);
-	dma->list_axi = TLB_2M_AXI_ADDR(dma->list_tlb) + (dma->list_iova & DMA_WINDOW_MASK);
+	dma->pcie_x = pcie_x;
+
+	// For the timeout: the link's nominal payload rate in bytes per ms.
+	pcie_capability_read_word(tt_dev->pdev, PCI_EXP_LNKSTA, &lnksta);
+	dma->link_bytes_per_ms = dma_link_bytes_per_ms(lnksta);
 
 	// With one vector, completions share vector 0 with firmware.
 	dma->vector = tt_dev->interrupt_vectors > BH_HDMA_MSI_VECTOR ? BH_HDMA_MSI_VECTOR : 0;
@@ -300,10 +317,11 @@ static void dma_start_locked(struct blackhole_device *bh)
 	struct bh_dma *dma = &bh->dma;
 	struct bh_dma_request *req;
 	struct bh_hdma_lli *list = dma->list;
+	struct tenstorrent_noc_tlb_config config = { 0 };
 	struct msi_msg msg;
-	unsigned int timeout_ms;
+	u64 timeout_ms;
+	u64 list_axi;
 	u32 data;
-	u32 i;
 
 	lockdep_assert_held(&dma->lock);
 
@@ -312,17 +330,24 @@ static void dma_start_locked(struct blackhole_device *bh)
 
 	req = list_first_entry(&dma->queue, struct bh_dma_request, node);
 	list_del(&req->node);
-	dma->nqueued--;
 	dma->active = req;
 
-	for (i = 0; i < req->nregions; i++)
-		blackhole_configure_tlb_2M(bh, dma->data_tlb[i], &req->region[i]);
+	// Point the submitter's work window at the list: it reaches host
+	// memory at its IOVA through the PCIe tile, bypassing the iATU. The
+	// arguments were checked at submission, so this can't fail.
+	config.addr = dma->list_iova & ~DMA_WINDOW_MASK;
+	config.x_end = dma->pcie_x;
+	config.y_end = 0;
+	blackhole_configure_tlb_2M(bh, req->work_tlb, &config);
+	list_axi = (u64)req->work_tlb * DMA_WINDOW_SIZE + (dma->list_iova & DMA_WINDOW_MASK);
 
-	// The engine, not the CPU, uses the windows, so make sure their
+	// The engine, not the CPU, uses the window, so make sure its
 	// configuration has landed before it can start.
 	ioread32(bh->tlb_regs);
 
 	memcpy(list, req->lli, req->count * sizeof(*list));
+	if (req->nimg)
+		memcpy(dma->list + BH_DMA_IMG_OFFSET, req->img, req->nimg * BH_DMA_IMG_SIZE);
 
 	// The element after the last one has a cycle bit that doesn't match, so
 	// the engine stops there and raises the stop MSI.
@@ -339,44 +364,34 @@ static void dma_start_locked(struct blackhole_device *bh)
 	hdma_write(bh, HDMA_MSI_ABORT_HIGH, msg.address_hi);
 	hdma_write(bh, HDMA_MSI_MSGD, data);
 
-	hdma_write(bh, HDMA_LLP_LOW, lower_32_bits(dma->list_axi));
-	hdma_write(bh, HDMA_LLP_HIGH, upper_32_bits(dma->list_axi));
+	hdma_write(bh, HDMA_LLP_LOW, lower_32_bits(list_axi));
+	hdma_write(bh, HDMA_LLP_HIGH, upper_32_bits(list_axi));
 	hdma_write(bh, HDMA_CYCLE_SYNC, HDMA_CYCLE_SYNC_CCS | HDMA_CYCLE_SYNC_CB);
 
 	// The list must be in memory before the doorbell.
 	dma_wmb();
 	hdma_write(bh, HDMA_DOORBELL, HDMA_DOORBELL_START);
 
-	timeout_ms = min_t(u64, DMA_TIMEOUT_BASE_MS + DIV_ROUND_UP_ULL(req->bytes, SZ_1M),
-			   DMA_TIMEOUT_MAX_MS);
+	timeout_ms = DMA_TIMEOUT_BASE_MS +
+		     div64_u64(req->bytes * DMA_TIMEOUT_SLACK, dma->link_bytes_per_ms);
 	dma->deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	mod_delayed_work(system_wq, &dma->timeout_work, msecs_to_jiffies(timeout_ms));
 }
 
-static void dma_complete_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
-{
-	struct bh_dma_request *req = *(struct bh_dma_request **)cmd->pdu;
-	int result = req->result;
-
-	kvfree(req);
-	tt_uring_cmd_done(cmd, result, issue_flags);
-}
-
-TT_URING_CMD_TASK_WORK(dma_complete_task_work, dma_complete_cmd)
-
-// Post the CQE of a request that is off the queue, leaving it counted as in
-// flight. Safe from any context.
+// Wake the submitter of a request that is off the queue, leaving it counted
+// as in flight. The submitter frees the request, so it must not be touched
+// after this. Safe from any context.
 static void dma_post_cqe(struct bh_dma_request *req, int result)
 {
 	req->result = result;
-	io_uring_cmd_complete_in_task(req->cmd, dma_complete_task_work);
+	complete(&req->done);
 }
 
 // End a request that is off the queue. Safe from any context.
 static void dma_end_request(struct bh_dma_request *req, int result)
 {
-	// The engine is done with the sources: the fd may unpin them once
-	// it sees the CQE.
+	// The engine is done with the sources and windows: the fd may unpin
+	// and free them once the ioctl returns.
 	atomic_dec(&req->priv->dma_inflight);
 	dma_post_cqe(req, result);
 }
@@ -424,7 +439,6 @@ static void dma_abort_active_locked(struct blackhole_device *bh, int result)
 		list_del(&req->node);
 		dma_end_request(req, result);
 	}
-	dma->nqueued = 0;
 }
 
 // Act on the channel's interrupt status. Returns false if the chain is still
@@ -529,7 +543,6 @@ void bh_dma_quiesce(struct tenstorrent_device *tt_dev, bool reachable)
 		list_add(&dma->active->node, &failed);
 	dma->active = NULL;
 	list_splice_tail_init(&dma->queue, &failed);
-	dma->nqueued = 0;
 
 	spin_unlock_irq(&dma->lock);
 
@@ -541,129 +554,142 @@ void bh_dma_quiesce(struct tenstorrent_device *tt_dev, bool reachable)
 	}
 }
 
-// Check a request and turn it into list elements. Nothing is split: a request
-// that doesn't fit the windows as given is rejected with -ENOSPC.
-static int dma_build_request(struct bh_dma *dma, struct bh_dma_request *req,
-			     const struct tenstorrent_dma_desc *descs)
+// Whether id is a window the fd owns, and where it is. Caller holds
+// priv->tlb_mutex.
+static bool dma_own_tlb(struct chardev_private *priv, u32 id, struct tlb_descriptor *desc)
 {
-	u32 i, r;
+	struct tenstorrent_device *tt_dev = priv->device;
+
+	if (id >= TENSTORRENT_MAX_INBOUND_TLBS || !test_bit(id, priv->tlbs))
+		return false;
+
+	return tt_dev->dev_class->describe_tlb(tt_dev, id, desc) == 0;
+}
+
+// Check a request and turn it into list elements. Nothing is split. Caller
+// holds priv->tlb_mutex. On a descriptor's error, *error_index is its index.
+static int dma_build_request(struct chardev_private *priv, struct bh_dma_request *req,
+			     const struct tenstorrent_dma_desc *descs, u32 *error_index)
+{
+	struct tlb_descriptor window;
+	u32 i;
+
+	// The list window is a 2M window: the engine reaches the list at
+	// its offset within one.
+	if (!dma_own_tlb(priv, req->work_tlb, &window) || window.bar != 0)
+		return -EINVAL;
 
 	for (i = 0; i < req->count; i++) {
 		const struct tenstorrent_dma_desc *d = &descs[i];
-		struct tenstorrent_noc_tlb_config *region;
-		u64 base = d->addr & ~DMA_WINDOW_MASK;
-		u64 offset = d->addr & DMA_WINDOW_MASK;
+		u64 base;
+		u64 end;
 
-		if (memchr_inv(d->reserved, 0, sizeof(d->reserved)))
-			return -EINVAL;
+		*error_index = i;
 
 		if (d->size == 0)
 			return -EINVAL;
 
-		if (offset + d->size > TENSTORRENT_DMA_WINDOW_SIZE)
-			return -ENOSPC;
+		if (d->tlb_id == req->work_tlb || !dma_own_tlb(priv, d->tlb_id, &window))
+			return -EINVAL;
 
-		for (r = 0; r < req->nregions; r++) {
-			region = &req->region[r];
-			if (region->addr == base && region->x_end == d->x &&
-			    region->y_end == d->y && region->noc == d->noc)
-				break;
-		}
+		if (check_add_overflow(d->offset, (u64)d->size, &end) || end > window.size)
+			return -EINVAL;
 
-		if (r == req->nregions) {
-			if (r == TENSTORRENT_DMA_WINDOWS)
-				return -ENOSPC;
-
-			// As user space's DMA window: relaxed ordering on the
-			// unicast-write static VC.
-			region = &req->region[r];
-			region->addr = base;
-			region->x_end = d->x;
-			region->y_end = d->y;
-			region->noc = d->noc;
-			region->static_vc = 1;
-			req->nregions++;
+		if (window.bar == 0) {
+			base = window.bar_offset;
+		} else {
+			if (!dma_4g_base)
+				return -EINVAL;
+			base = dma_4g_base + window.bar_offset;
 		}
 
 		req->lli[i].control = cpu_to_le32(LLI_CB);
 		req->lli[i].size = cpu_to_le32(d->size);
-		req->lli[i].sar = cpu_to_le64(d->src);
-		req->lli[i].dar = cpu_to_le64(TLB_2M_AXI_ADDR(dma->data_tlb[r]) + offset);
+		req->lli[i].sar = cpu_to_le64(d->host_addr);
+		req->lli[i].dar = cpu_to_le64(base + d->offset);
 		req->bytes += d->size;
 	}
 
+	*error_index = U32_MAX;
 	return 0;
 }
 
-// Queue a request. Called with reset_rwsem held shared on a current fd.
-// Returns -EIOCBQUEUED once the request is queued; its CQE comes later.
-int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
-		 const struct tenstorrent_dma_write *args)
+// TENSTORRENT_IOCTL_DMA_WRITE. Called with reset_rwsem held shared on a
+// current fd; returns with it held, but sleeps without it so that a reset can
+// get in, fail the request and wake this.
+long bh_dma_write(struct chardev_private *priv, struct tenstorrent_dma_write __user *arg)
 {
-	struct blackhole_device *bh = tt_dev_to_bh_dev(priv->device);
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
 	struct bh_dma *dma = &bh->dma;
 	struct tenstorrent_dma_desc *descs;
+	struct tenstorrent_dma_write args;
 	struct bh_dma_request *req;
+	u32 error_index = U32_MAX;
 	unsigned long flags;
+	long ret;
 	u32 i;
-	int ret;
 
-	BUILD_BUG_ON(sizeof(req) > sizeof(cmd->pdu));
+	if (copy_from_user(&args, arg, sizeof(args)))
+		return -EFAULT;
+
+	if (args.argsz != sizeof(args) || args.flags != 0 || args.reserved != 0)
+		return -EINVAL;
 
 	if (!READ_ONCE(dma->enabled))
 		return -EOPNOTSUPP;
 
-	if (args->flags != 0 || args->count == 0 || args->count > TENSTORRENT_DMA_MAX_DESCS)
+	if (args.count == 0 || args.count > TENSTORRENT_DMA_MAX_DESCS)
 		return -EINVAL;
 
-	// A shortcut: the count is checked again under the lock.
-	if (READ_ONCE(dma->nqueued) >= TENSTORRENT_DMA_MAX_QUEUED)
-		return -EBUSY;
-
 	// Charged to the submitter, as user space decides how many there are.
-	req = kvzalloc(struct_size(req, lli, args->count), GFP_KERNEL_ACCOUNT);
+	req = kvzalloc(struct_size(req, lli, args.count), GFP_KERNEL_ACCOUNT);
 	if (!req)
 		return -ENOMEM;
 
-	req->cmd = cmd;
+	init_completion(&req->done);
 	req->priv = priv;
-	req->count = args->count;
+	req->count = args.count;
+	req->work_tlb = args.work_tlb;
 
 	// Everything is checked and run from this copy.
-	descs = kvmalloc_array(args->count, sizeof(*descs), GFP_KERNEL_ACCOUNT);
+	descs = kvmalloc_array(args.count, sizeof(*descs), GFP_KERNEL_ACCOUNT);
 	if (!descs) {
 		ret = -ENOMEM;
 		goto err_free_req;
 	}
 
-	if (copy_from_user(descs, u64_to_user_ptr(args->descs), args->count * sizeof(*descs))) {
+	if (copy_from_user(descs, u64_to_user_ptr(args.descs), args.count * sizeof(*descs))) {
 		ret = -EFAULT;
 		goto err_free_descs;
 	}
 
-	ret = dma_build_request(dma, req, descs);
-	if (ret)
-		goto err_free_descs;
+	// The engine may write only through the fd's own windows and read only
+	// its own pinned or allocated memory. Check both and count the request
+	// under the mutexes FREE_TLB, CONFIGURE_TLB and UNPIN_PAGES take, so
+	// nothing the request uses can go away or move before it ends.
+	mutex_lock(&priv->tlb_mutex);
 
-	// The engine may read only the fd's own pinned or allocated memory.
-	// Check it and count the request under the mutex UNPIN_PAGES takes,
-	// so nothing the request reads can be unpinned before it ends.
+	ret = dma_build_request(priv, req, descs, &error_index);
+	if (ret)
+		goto err_unlock_tlb;
+
 	mutex_lock(&priv->mutex);
 
 	for (i = 0; i < req->count; i++) {
-		if (!tenstorrent_is_dma_source(priv, descs[i].src, descs[i].size)) {
+		if (!tenstorrent_is_dma_source(priv, descs[i].host_addr, descs[i].size)) {
 			mutex_unlock(&priv->mutex);
-			ret = -EINVAL;
-			goto err_free_descs;
+			error_index = i;
+			ret = -EFAULT;
+			goto err_unlock_tlb;
 		}
 	}
 
 	atomic_inc(&priv->dma_inflight);
 	mutex_unlock(&priv->mutex);
+	mutex_unlock(&priv->tlb_mutex);
 
 	kvfree(descs);
-
-	*(struct bh_dma_request **)cmd->pdu = req;
 
 	spin_lock_irqsave(&dma->lock, flags);
 
@@ -674,20 +700,25 @@ int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
 		goto err_free_req;
 	}
 
-	if (dma->nqueued >= TENSTORRENT_DMA_MAX_QUEUED) {
-		spin_unlock_irqrestore(&dma->lock, flags);
-		atomic_dec(&priv->dma_inflight);
-		ret = -EBUSY;
-		goto err_free_req;
-	}
-
 	list_add_tail(&req->node, &dma->queue);
-	dma->nqueued++;
 	dma_start_locked(bh);
 	spin_unlock_irqrestore(&dma->lock, flags);
 
-	return -EIOCBQUEUED;
+	// Not interruptible: a chain that has started can't be taken back,
+	// and the timeout bounds the wait. The fd and with it priv stay while
+	// this is in the ioctl.
+	up_read(&tt_dev->reset_rwsem);
+	wait_for_completion(&req->done);
+	down_read(&tt_dev->reset_rwsem);
 
+	ret = req->result;
+	kvfree(req);
+	return ret;
+
+err_unlock_tlb:
+	mutex_unlock(&priv->tlb_mutex);
+	if (error_index != U32_MAX && put_user(error_index, &arg->error_index))
+		ret = -EFAULT;
 err_free_descs:
 	kvfree(descs);
 err_free_req:
@@ -695,27 +726,157 @@ err_free_req:
 	return ret;
 }
 
-#else // !TT_HAVE_URING_CMD
-
-void bh_dma_enable(struct blackhole_device *bh)
+// EXPERIMENT. DMA_WRITE_XY: see ioctl.h. Called and returns as bh_dma_write.
+long bh_dma_write_xy(struct chardev_private *priv, void __user *uarg)
 {
+	struct tenstorrent_dma_write_xy __user *arg = uarg;
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
+	struct bh_dma *dma = &bh->dma;
+	struct tenstorrent_noc_tlb_config cur = { 0 };
+	struct tenstorrent_dma_desc_xy *descs;
+	struct tenstorrent_dma_write_xy args;
+	struct tlb_descriptor window;
+	struct bh_dma_request *req;
+	unsigned int per = dma_cfg_elem_bytes == 4 ? 3 : 1;
+	bool have_cur = false;
+	unsigned long flags;
+	u32 n = 0;
+	long ret;
+	u32 i, k;
+
+	if (copy_from_user(&args, arg, sizeof(args)))
+		return -EFAULT;
+
+	if (args.argsz != sizeof(args) || args.flags != 0)
+		return -EINVAL;
+
+	if (!READ_ONCE(dma->enabled))
+		return -EOPNOTSUPP;
+
+	if (args.count == 0 || args.count > TENSTORRENT_DMA_MAX_DESCS)
+		return -EINVAL;
+
+	// Room for every descriptor to need a retarget.
+	req = kvzalloc(struct_size(req, lli, (size_t)args.count * (1 + per)), GFP_KERNEL_ACCOUNT);
+	if (!req)
+		return -ENOMEM;
+
+	init_completion(&req->done);
+	req->priv = priv;
+	req->work_tlb = args.work_tlb;
+
+	req->img = kvmalloc_array(args.count, BH_DMA_IMG_SIZE, GFP_KERNEL_ACCOUNT);
+	descs = kvmalloc_array(args.count, sizeof(*descs), GFP_KERNEL_ACCOUNT);
+	if (!req->img || !descs) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	if (copy_from_user(descs, u64_to_user_ptr(args.descs), args.count * sizeof(*descs))) {
+		ret = -EFAULT;
+		goto err_free;
+	}
+
+	mutex_lock(&priv->tlb_mutex);
+
+	ret = -EINVAL;
+	if (args.data_tlb == args.work_tlb ||
+	    !dma_own_tlb(priv, args.work_tlb, &window) || window.bar != 0 ||
+	    !dma_own_tlb(priv, args.data_tlb, &window) || window.bar != 0)
+		goto err_unlock_tlb;
+
+	for (i = 0; i < args.count; i++) {
+		const struct tenstorrent_dma_desc_xy *d = &descs[i];
+		u64 base = d->noc_addr & ~DMA_WINDOW_MASK;
+		u64 offset = d->noc_addr & DMA_WINDOW_MASK;
+
+		if (d->size == 0 || offset + d->size > DMA_WINDOW_SIZE)
+			goto err_unlock_tlb;
+
+		if (!have_cur || cur.addr != base || cur.x_end != d->x || cur.y_end != d->y) {
+			u64 img_iova = dma->list_iova + BH_DMA_IMG_OFFSET + (u64)req->nimg * BH_DMA_IMG_SIZE;
+
+			cur.addr = base;
+			cur.x_end = d->x;
+			cur.y_end = d->y;
+			cur.static_vc = 1;
+			have_cur = true;
+			blackhole_tlb_2M_image(&cur, req->img[req->nimg]);
+			req->nimg++;
+
+			for (k = 0; k < per; k++) {
+				u32 bytes = BH_DMA_IMG_SIZE / per;
+
+				req->lli[n].control = cpu_to_le32(LLI_CB);
+				req->lli[n].size = cpu_to_le32(bytes);
+				req->lli[n].sar = cpu_to_le64(img_iova + k * bytes);
+				req->lli[n].dar = cpu_to_le64(TLB_CFG_AXI_ADDR(args.data_tlb) + k * bytes);
+				n++;
+			}
+		}
+
+		req->lli[n].control = cpu_to_le32(LLI_CB);
+		req->lli[n].size = cpu_to_le32(d->size);
+		req->lli[n].sar = cpu_to_le64(d->host_addr);
+		req->lli[n].dar = cpu_to_le64((u64)window.bar_offset + offset);
+		req->bytes += d->size;
+		n++;
+	}
+	req->count = n;
+
+	mutex_lock(&priv->mutex);
+
+	for (i = 0; i < args.count; i++) {
+		if (!tenstorrent_is_dma_source(priv, descs[i].host_addr, descs[i].size)) {
+			mutex_unlock(&priv->mutex);
+			ret = -EFAULT;
+			goto err_unlock_tlb;
+		}
+	}
+
+	atomic_inc(&priv->dma_inflight);
+	mutex_unlock(&priv->mutex);
+	mutex_unlock(&priv->tlb_mutex);
+
+	kvfree(descs);
+	descs = NULL;
+
+	spin_lock_irqsave(&dma->lock, flags);
+
+	if (!dma->enabled) {
+		spin_unlock_irqrestore(&dma->lock, flags);
+		atomic_dec(&priv->dma_inflight);
+		ret = -EOPNOTSUPP;
+		goto err_free;
+	}
+
+	list_add_tail(&req->node, &dma->queue);
+	dma_start_locked(bh);
+	spin_unlock_irqrestore(&dma->lock, flags);
+
+	up_read(&tt_dev->reset_rwsem);
+	wait_for_completion(&req->done);
+	down_read(&tt_dev->reset_rwsem);
+
+	ret = req->result;
+	if (put_user(req->nimg, &arg->retargets))
+		ret = -EFAULT;
+	goto err_free;
+
+err_unlock_tlb:
+	mutex_unlock(&priv->tlb_mutex);
+err_free:
+	kvfree(descs);
+	kvfree(req->img);
+	kvfree(req);
+	return ret;
 }
 
-void bh_dma_quiesce(struct tenstorrent_device *tt_dev, bool reachable)
+bool bh_dma_available(struct tenstorrent_device *tt_dev)
 {
+	return READ_ONCE(tt_dev_to_bh_dev(tt_dev)->dma.enabled);
 }
-
-void bh_dma_interrupt(struct blackhole_device *bh)
-{
-}
-
-int bh_dma_write(struct chardev_private *priv, struct io_uring_cmd *cmd,
-		 const struct tenstorrent_dma_write *args)
-{
-	return -EOPNOTSUPP;
-}
-
-#endif // TT_HAVE_URING_CMD
 
 // Turn DMA back on after a reset that left the chip and its firmware running,
 // such as a PCIe link reset.

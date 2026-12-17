@@ -174,8 +174,26 @@ struct TLB_4G_REG {
 };
 static_assert(sizeof(struct TLB_4G_REG) == TLB_REG_SIZE, "TLB_4G_REG size mismatch");
 
-// The DMA windows are 2M windows.
-static_assert(TENSTORRENT_DMA_WINDOW_SIZE == TLB_2M_WINDOW_SIZE);
+// The three register words that point a 2M window at config.
+void blackhole_tlb_2M_image(const struct tenstorrent_noc_tlb_config *config, __le32 words[3])
+{
+	struct TLB_2M_REG reg = { 0 };
+
+	reg.address = config->addr >> TLB_2M_SHIFT;
+	reg.x_end = config->x_end;
+	reg.y_end = config->y_end;
+	reg.x_start = config->x_start;
+	reg.y_start = config->y_start;
+	reg.noc = config->noc;
+	reg.multicast = config->mcast;
+	reg.ordering = config->ordering;
+	reg.linked = config->linked;
+	reg.use_static_vc = config->static_vc;
+
+	words[0] = cpu_to_le32(reg.low32);
+	words[1] = cpu_to_le32(reg.mid32);
+	words[2] = cpu_to_le32(reg.high32);
+}
 
 int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
 			       struct tenstorrent_noc_tlb_config *config)
@@ -766,9 +784,7 @@ static bool blackhole_init(struct tenstorrent_device *tt_dev)
 	set_bit(KERNEL_TLB_INDEX, tt_dev->tlbs);
 	mutex_init(&bh->kernel_tlb_mutex);
 
-	// DMA takes the 2M windows just below it, leaving the strided windows
-	// at the bottom in the pool.
-	bh_dma_init(bh, KERNEL_TLB_INDEX - BH_DMA_TLB_COUNT);
+	bh_dma_init(bh);
 
 	// Initialize once and reserve the device-lifetime DMA buffer. The MSI
 	// handler may schedule work after the firmware handshake, which happens
@@ -1002,8 +1018,9 @@ struct tenstorrent_device_class blackhole_class = {
 	.configure_outbound_atu = blackhole_configure_outbound_atu,
 	.noc_write32 = blackhole_noc_write32,
 	.interrupt = blackhole_interrupt,
-	.max_msi_vectors = BH_MSI_VECTORS,
 	.dma_write = bh_dma_write,
+	.dma_write_xy = bh_dma_write_xy,
+	.dma_available = bh_dma_available,
 	.dma_quiesce = bh_dma_quiesce,
 	.dma_resume = bh_dma_resume,
 	.noc_read = blackhole_noc_read,

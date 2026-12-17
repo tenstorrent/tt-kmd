@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Host-to-device DMA on Blackhole: the smallest complete use of
-// TENSTORRENT_URING_CMD_DMA_WRITE.
+// TENSTORRENT_IOCTL_DMA_WRITE.
 //
-// It pins a buffer, submits one DMA_WRITE through io_uring, waits for the
-// CQE, and reads the data back from the device with NOC_READ.
+// It pins a buffer, points a TLB window at the destination, writes the buffer
+// through that window with one DMA_WRITE, and reads the data back from the
+// device with NOC_READ.
 //
-// Needs Linux 6.6 or newer, and firmware that leaves HDMA channel 1 to the
-// host; otherwise the CQE says EOPNOTSUPP.
+// Needs firmware that leaves HDMA channel 1 to the host; GET_DEVICE_INFO says
+// whether the device can do DMA.
 //
-// To Compile (liburing 2.2 or newer):
-//  gcc -Wall -o dma-write dma-write.c -luring
+// To Compile:
+//  gcc -Wall -o dma-write dma-write.c
 //
 // To Run:
 //  ./dma-write <device> <x> <y> <address> [size]
@@ -20,8 +21,9 @@
 // translation names it:
 //  ./dma-write /dev/tenstorrent/0 17 12 0x10000000 4096
 //
-// [address, address + size) must not cross a 2 MiB boundary: the driver
-// doesn't split requests. size must be a multiple of 4, for the read-back.
+// [address, address + size) must not cross a 2 MiB boundary: one descriptor
+// goes through one window, and this uses a 2 MiB window. size must be a
+// multiple of 4, for the read-back.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -33,36 +35,11 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#include <liburing.h>
-
 #include "../ioctl.h"
 
 #define FATAL(fmt, ...) do { fprintf(stderr, fmt "\n", ##__VA_ARGS__); exit(1); } while (0)
 
-static void submit_dma_write(struct io_uring *ring, int fd, const struct tenstorrent_dma_desc *descs, uint32_t count)
-{
-	struct tenstorrent_dma_write args = {
-		.descs = (uintptr_t)descs,
-		.count = count,
-		.flags = 0,
-	};
-	uint32_t cmd_op = TENSTORRENT_URING_CMD_DMA_WRITE;
-	struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-
-	if (!sqe)
-		FATAL("io_uring_get_sqe: submission queue full");
-
-	// An IORING_OP_URING_CMD SQE carries the command in cmd_op and its
-	// payload in the command area. liburing 2.2 doesn't name those fields:
-	// cmd_op is the first four bytes of off, and the command area starts
-	// at addr3.
-	io_uring_prep_rw(IORING_OP_URING_CMD, sqe, fd, NULL, 0, 0);
-	memcpy((uint8_t *)sqe + offsetof(struct io_uring_sqe, off), &cmd_op, sizeof(cmd_op));
-	memcpy((uint8_t *)sqe + offsetof(struct io_uring_sqe, addr3), &args, sizeof(args));
-
-	if (io_uring_submit(ring) != 1)
-		FATAL("io_uring_submit failed");
-}
+#define WINDOW_SIZE (1ull << 21)
 
 static uint32_t noc_read32(int fd, uint16_t x, uint16_t y, uint64_t addr)
 {
@@ -80,13 +57,24 @@ static uint32_t noc_read32(int fd, uint16_t x, uint16_t y, uint64_t addr)
 	return (uint32_t)io.value;
 }
 
+static uint32_t allocate_window(int fd)
+{
+	struct tenstorrent_allocate_tlb tlb = { .in.size = WINDOW_SIZE };
+
+	if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_TLB, &tlb) != 0)
+		FATAL("ALLOCATE_TLB: %s", strerror(errno));
+
+	return tlb.out.id;
+}
+
 int main(int argc, char *argv[])
 {
+	struct tenstorrent_get_device_info info = { .in.output_size_bytes = sizeof(info.out) };
 	struct tenstorrent_pin_pages pin = { 0 };
-	struct tenstorrent_unpin_pages unpin = { 0 };
+	struct tenstorrent_configure_tlb configure = { 0 };
 	struct tenstorrent_dma_desc desc = { 0 };
-	struct io_uring ring;
-	struct io_uring_cqe *cqe;
+	struct tenstorrent_dma_write write = { .argsz = sizeof(write) };
+	uint32_t data_tlb, work_tlb;
 	uint16_t x, y;
 	uint64_t addr;
 	uint32_t size = 4096;
@@ -95,7 +83,6 @@ int main(int argc, char *argv[])
 	uint32_t *buf;
 	uint32_t i;
 	int fd;
-	int r;
 
 	if (argc < 5 || argc > 6)
 		FATAL("Usage: %s <device> <x> <y> <address> [size]", argv[0]);
@@ -109,13 +96,18 @@ int main(int argc, char *argv[])
 	if (size == 0 || size % 4 != 0)
 		FATAL("size must be a non-zero multiple of 4");
 
-	if ((addr & (TENSTORRENT_DMA_WINDOW_SIZE - 1)) + size > TENSTORRENT_DMA_WINDOW_SIZE)
-		FATAL("0x%llx + %u bytes crosses a 2 MiB boundary; the driver doesn't split requests",
+	if ((addr & (WINDOW_SIZE - 1)) + size > WINDOW_SIZE)
+		FATAL("0x%llx + %u bytes crosses a 2 MiB boundary; that takes a second descriptor and window",
 		      (unsigned long long)addr, size);
 
 	fd = open(argv[1], O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		FATAL("open %s: %s", argv[1], strerror(errno));
+
+	if (ioctl(fd, TENSTORRENT_IOCTL_GET_DEVICE_INFO, &info) != 0)
+		FATAL("GET_DEVICE_INFO: %s", strerror(errno));
+	if (!(info.out.flags & TENSTORRENT_DEVICE_INFO_DMA_WRITE))
+		FATAL("This device can't do DMA_WRITE (old firmware or driver?)");
 
 	// The source: pinned host memory, which the device reaches by IOVA.
 	alloc_size = (size + page - 1) / page * page;
@@ -132,32 +124,34 @@ int main(int argc, char *argv[])
 	if (ioctl(fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) != 0)
 		FATAL("PIN_PAGES: %s", strerror(errno));
 
-	r = io_uring_queue_init(8, &ring, 0);
-	if (r < 0)
-		FATAL("io_uring_queue_init: %s", strerror(-r));
+	// The destination: a window pointed at the 2 MiB of (x, y) that holds
+	// addr. It needs no mmap; the engine writes through it, not the CPU.
+	data_tlb = allocate_window(fd);
+	configure.in.id = data_tlb;
+	configure.in.config.addr = addr & ~(WINDOW_SIZE - 1);
+	configure.in.config.x_end = x;
+	configure.in.config.y_end = y;
+	if (ioctl(fd, TENSTORRENT_IOCTL_CONFIGURE_TLB, &configure) != 0)
+		FATAL("CONFIGURE_TLB: %s", strerror(errno));
 
-	// One descriptor: all of the buffer to (x, y, addr) on NOC 0. The
-	// descriptor must stay put until the CQE arrives.
-	desc.src = pin.out.physical_address;
-	desc.addr = addr;
+	// One more window for the driver's own use during the call. It needs
+	// no configuration.
+	work_tlb = allocate_window(fd);
+
+	// One descriptor: all of the buffer to addr's offset in the window.
+	desc.host_addr = pin.out.physical_address;
+	desc.offset = addr & (WINDOW_SIZE - 1);
 	desc.size = size;
-	desc.x = x;
-	desc.y = y;
-	desc.noc = 0;
+	desc.tlb_id = data_tlb;
 
-	submit_dma_write(&ring, fd, &desc, 1);
+	write.descs = (uintptr_t)&desc;
+	write.count = 1;
+	write.work_tlb = work_tlb;
 
-	r = io_uring_wait_cqe(&ring, &cqe);
-	if (r < 0)
-		FATAL("io_uring_wait_cqe: %s", strerror(-r));
+	// Returns once the engine has issued every write.
+	if (ioctl(fd, TENSTORRENT_IOCTL_DMA_WRITE, &write) != 0)
+		FATAL("DMA_WRITE: %s", strerror(errno));
 
-	r = cqe->res;
-	io_uring_cqe_seen(&ring, cqe);
-	if (r < 0)
-		FATAL("DMA_WRITE: %s", strerror(-r));
-
-	// A successful CQE means the engine has issued every write. Read them
-	// back.
 	for (i = 0; i < size / 4; i++) {
 		uint32_t got = noc_read32(fd, x, y, addr + i * 4);
 
@@ -169,14 +163,7 @@ int main(int argc, char *argv[])
 	printf("Wrote %u bytes to (%u, %u) 0x%llx by DMA and read them back.\n",
 	       size, x, y, (unsigned long long)addr);
 
-	io_uring_queue_exit(&ring);
-
-	// The pinning would also go with the fd.
-	unpin.in.virtual_address = (uintptr_t)buf;
-	unpin.in.size = alloc_size;
-	if (ioctl(fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin) != 0)
-		FATAL("UNPIN_PAGES: %s", strerror(errno));
-
+	// The pinning and the windows go with the fd.
 	close(fd);
 	free(buf);
 	return 0;

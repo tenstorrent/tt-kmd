@@ -507,6 +507,7 @@ static const struct tt_hwmon_label bh_hwmon_labels[] = {
 static const struct tt_hwmon_attr bh_hwmon_attrs[] = {
 	{ TELEMETRY_ASIC_TEMP,          hwmon_temp,  hwmon_temp_input  },
 	{ TELEMETRY_THM_LIMIT_THROTTLE, hwmon_temp,  hwmon_temp_max    },
+	{ TELEMETRY_THM_LIMIT_SHUTDOWN, hwmon_temp,  hwmon_temp_crit   },
 	{ TELEMETRY_VCORE,              hwmon_in,    hwmon_in_input    },
 	{ TELEMETRY_VDD_LIMITS,         hwmon_in,    hwmon_in_max      },
 	{ TELEMETRY_CURRENT,            hwmon_curr,  hwmon_curr_input  },
@@ -517,21 +518,288 @@ static const struct tt_hwmon_attr bh_hwmon_attrs[] = {
 	{ 0 },	// sentinel
 };
 
+static int bh_telemetry_attr_read(struct device *dev, struct device_attribute *attr, u32 *value)
+{
+	struct tenstorrent_device *tt_dev = dev_get_drvdata(dev);
+	struct tenstorrent_sysfs_attr *data = container_of(attr, struct tenstorrent_sysfs_attr, attr);
+
+	return tt_telemetry_read32(tt_dev, data->tag_id, value);
+}
+
+// The names below follow the firmware's enums; the order is firmware ABI.
+
+// enum aiclk_arb_min: each requests a floor, the highest wins.
+static const char *const bh_aiclk_arb_min_names[] = {
+	"fmin", "busy",
+};
+
+// enum aiclk_arb_max: each imposes a ceiling, the lowest wins.
+static const char *const bh_aiclk_arb_max_names[] = {
+	"fmax", "tdp", "fast_tdc", "tdc", "thm", "board_power", "voltage",
+	"gddr_thm", "doppler_slow", "doppler_critical", "host_fmax",
+};
+
+// enum targ_freq_reason
+static const char *const bh_aiclk_reason_names[] = {
+	"min_arb", "max_arb", "fmin", "sweep", "forced",
+};
+
+// telemetry_feature_flags_bits_0_t
+static const char *const bh_fw_feature_names[] = {
+	"kernel_nops_at_aiclk_fmin", "gddr_therm_trip", "extended_board_id",
+	"hdma_host_channel_1", "device_events",
+};
+
+// bh_pcie_mode_t
+static const char *const bh_pcie_mode_names[] = {
+	"disabled", "endpoint", "root_port",
+};
+
+// Print the name for index, or the index itself if firmware is newer than
+// the table.
+static ssize_t bh_emit_name(char *buf, ssize_t len, const char *const *names, size_t count,
+			    const char *unknown_prefix, u32 index)
+{
+	if (index < count)
+		return sysfs_emit_at(buf, len, "%s", names[index]);
+
+	return sysfs_emit_at(buf, len, "%s%u", unknown_prefix, index);
+}
+
+// AICLK_ARB_MIN and AICLK_ARB_MAX: the effective limit in MHz and the arbiter
+// that set it, as "<MHz> <arbiter>".
+static ssize_t bh_show_aiclk_arb(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tenstorrent_sysfs_attr *data = container_of(attr, struct tenstorrent_sysfs_attr, attr);
+	bool is_min = data->tag_id == TELEMETRY_AICLK_ARB_MIN;
+	const char *const *names = is_min ? bh_aiclk_arb_min_names : bh_aiclk_arb_max_names;
+	size_t count = is_min ? ARRAY_SIZE(bh_aiclk_arb_min_names) : ARRAY_SIZE(bh_aiclk_arb_max_names);
+	ssize_t len;
+	u32 value;
+	int r;
+
+	r = bh_telemetry_attr_read(dev, attr, &value);
+	if (r)
+		return r;
+
+	len = sysfs_emit(buf, "%u ", value & 0xFFFF);
+	len += bh_emit_name(buf, len, names, count, "arb", value >> 16);
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+// AICLK_PPM_INFO: why AICLK has its current target, as "<reason>", followed
+// by " <arbiter>" when the reason is an arbiter.
+static ssize_t bh_show_aiclk_ppm_info(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	u32 value, arbiter, reason;
+	ssize_t len;
+	int r;
+
+	r = bh_telemetry_attr_read(dev, attr, &value);
+	if (r)
+		return r;
+
+	arbiter = value & 0xFFFF;
+	reason = value >> 16;
+
+	len = bh_emit_name(buf, 0, bh_aiclk_reason_names, ARRAY_SIZE(bh_aiclk_reason_names), "reason", reason);
+	if (reason == 0) {
+		len += sysfs_emit_at(buf, len, " ");
+		len += bh_emit_name(buf, len, bh_aiclk_arb_min_names, ARRAY_SIZE(bh_aiclk_arb_min_names), "arb", arbiter);
+	} else if (reason == 1) {
+		len += sysfs_emit_at(buf, len, " ");
+		len += bh_emit_name(buf, len, bh_aiclk_arb_max_names, ARRAY_SIZE(bh_aiclk_arb_max_names), "arb", arbiter);
+	}
+
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+// Bitmask tags: the names of the set bits, space-separated.  Nothing set
+// prints an empty line.
+static ssize_t bh_show_flag_names(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tenstorrent_sysfs_attr *data = container_of(attr, struct tenstorrent_sysfs_attr, attr);
+	const char *const *names;
+	unsigned long value;
+	ssize_t len = 0;
+	size_t count;
+	unsigned int bit;
+	u32 raw;
+	int r;
+
+	switch (data->tag_id) {
+	case TELEMETRY_ENABLED_MIN_ARB:
+		names = bh_aiclk_arb_min_names;
+		count = ARRAY_SIZE(bh_aiclk_arb_min_names);
+		break;
+	case TELEMETRY_ENABLED_MAX_ARB:
+		names = bh_aiclk_arb_max_names;
+		count = ARRAY_SIZE(bh_aiclk_arb_max_names);
+		break;
+	default:
+		names = bh_fw_feature_names;
+		count = ARRAY_SIZE(bh_fw_feature_names);
+		break;
+	}
+
+	r = bh_telemetry_attr_read(dev, attr, &raw);
+	if (r)
+		return r;
+
+	value = raw;
+	for_each_set_bit(bit, &value, 32) {
+		if (len)
+			len += sysfs_emit_at(buf, len, " ");
+		len += bh_emit_name(buf, len, names, count, "bit", bit);
+	}
+
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+// PCIE_USAGE: the mode of each of the two PCIe controllers, 2 bits each.
+static ssize_t bh_show_pcie_usage(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	ssize_t len;
+	u32 value;
+	int r;
+
+	r = bh_telemetry_attr_read(dev, attr, &value);
+	if (r)
+		return r;
+
+	len = bh_emit_name(buf, 0, bh_pcie_mode_names, ARRAY_SIZE(bh_pcie_mode_names), "mode", value & 0x3);
+	len += sysfs_emit_at(buf, len, " ");
+	len += bh_emit_name(buf, len, bh_pcie_mode_names, ARRAY_SIZE(bh_pcie_mode_names), "mode", (value >> 2) & 0x3);
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+// GDDR_FW_VERSION: major in the upper half, minor in the lower.
+static ssize_t bh_show_gddr_fw_ver(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	u32 value;
+	int r;
+
+	r = bh_telemetry_attr_read(dev, attr, &value);
+	if (r)
+		return r;
+
+	return sysfs_emit(buf, "%u.%u\n", value >> 16, value & 0xFFFF);
+}
+
+// FAN_SPEED: target duty cycle in percent.
+static ssize_t bh_show_fan_speed(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	u32 value;
+	int r;
+
+	r = bh_telemetry_attr_read(dev, attr, &value);
+	if (r)
+		return r;
+
+	if (value == 0xFFFFFFFF)
+		return -ENODATA; // Firmware reports fan control disabled
+
+	return sysfs_emit(buf, "%u\n", value);
+}
+
+#define BH_TELEM_ATTR(_name, _show) __ATTR(_name, S_IRUGO, _show, NULL)
+
+// One field per GDDR instance.  Each of the 4 tags carries two instances, in
+// its lower and upper halves.
+#define BH_GDDR_PAIR_FIELDS(shift, width) .num_tags = 4, TT_SYSFS_FIELDS(shift, width, 16, 2)
+
 static struct tenstorrent_sysfs_attr bh_sysfs_attributes[] = {
-	{ TELEMETRY_AICLK, __ATTR(tt_aiclk,  S_IRUGO, tt_sysfs_show_u32_dec, NULL) },
-	{ TELEMETRY_AXICLK, __ATTR(tt_axiclk, S_IRUGO, tt_sysfs_show_u32_dec, NULL) },
-	{ TELEMETRY_ARCCLK, __ATTR(tt_arcclk, S_IRUGO, tt_sysfs_show_u32_dec, NULL) },
-	{ TELEMETRY_BOARD_ID, __ATTR(tt_serial, S_IRUGO, tt_sysfs_show_u64_hex, NULL) },
-	{ TELEMETRY_BOARD_ID, __ATTR(tt_card_type, S_IRUGO, tt_sysfs_show_card_type, NULL) },
-	{ TELEMETRY_FLASH_BUNDLE_VERSION, __ATTR(tt_fw_bundle_ver, S_IRUGO, tt_sysfs_show_u32_ver, NULL) },
-	{ TELEMETRY_BM_APP_FW_VERSION, __ATTR(tt_m3app_fw_ver, S_IRUGO, tt_sysfs_show_u32_ver, NULL) },
-	{ TELEMETRY_ASIC_ID, __ATTR(tt_asic_id, S_IRUGO, tt_sysfs_show_u64_hex, NULL) },
-	{ TELEMETRY_TIMER_HEARTBEAT, __ATTR(tt_heartbeat, S_IRUGO, tt_sysfs_show_u32_dec, NULL) },
-	{ TELEMETRY_THERM_TRIP_COUNT, __ATTR(tt_therm_trip_count, S_IRUGO, tt_sysfs_show_u32_dec, NULL) },
+	// Identity
+	{ TELEMETRY_BOARD_ID, BH_TELEM_ATTR(tt_serial, tt_sysfs_show_u64_hex), .num_tags = 2 },
+	{ TELEMETRY_BOARD_ID, BH_TELEM_ATTR(tt_card_type, tt_sysfs_show_card_type) },
+	{ TELEMETRY_ASIC_ID, BH_TELEM_ATTR(tt_asic_id, tt_sysfs_show_u64_hex), .num_tags = 2 },
+	{ TELEMETRY_ASIC_LOCATION, BH_TELEM_ATTR(tt_asic_location, tt_sysfs_show_u32_dec) },
+
+	// Firmware
+	{ TELEMETRY_FLASH_BUNDLE_VERSION, BH_TELEM_ATTR(tt_fw_bundle_ver, tt_sysfs_show_u32_ver) },
+	{ TELEMETRY_BM_APP_FW_VERSION, BH_TELEM_ATTR(tt_m3app_fw_ver, tt_sysfs_show_u32_ver) },
+	{ TELEMETRY_BM_BL_FW_VERSION, BH_TELEM_ATTR(tt_m3bl_fw_ver, tt_sysfs_show_u32_ver) },
+	{ TELEMETRY_CM_FW_VERSION, BH_TELEM_ATTR(tt_arc_fw_ver, tt_sysfs_show_u32_ver) },
+	{ TELEMETRY_ETH_FW_VERSION, BH_TELEM_ATTR(tt_eth_fw_ver, tt_sysfs_show_u32_ver) },
+	{ TELEMETRY_GDDR_FW_VERSION, BH_TELEM_ATTR(tt_gddr_fw_ver, bh_show_gddr_fw_ver) },
+	{ TELEMETRY_FW_CAPABILITIES_0, BH_TELEM_ATTR(tt_fw_capabilities, bh_show_flag_names) },
+	{ TELEMETRY_FW_ACTIVE_CONFIG_0, BH_TELEM_ATTR(tt_fw_active_config, bh_show_flag_names) },
+	{ TELEMETRY_TIMER_HEARTBEAT, BH_TELEM_ATTR(tt_heartbeat, tt_sysfs_show_u32_dec) },
+
+	// Clocks
+	{ TELEMETRY_AICLK, BH_TELEM_ATTR(tt_aiclk, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_AXICLK, BH_TELEM_ATTR(tt_axiclk, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_ARCCLK, BH_TELEM_ATTR(tt_arcclk, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_L2CPUCLK0, BH_TELEM_ATTR(tt_l2cpuclk0, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_L2CPUCLK1, BH_TELEM_ATTR(tt_l2cpuclk1, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_L2CPUCLK2, BH_TELEM_ATTR(tt_l2cpuclk2, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_L2CPUCLK3, BH_TELEM_ATTR(tt_l2cpuclk3, tt_sysfs_show_u32_dec) },
+
+	// AICLK arbitration and throttling
+	{ TELEMETRY_AICLK_LIMIT_MAX, BH_TELEM_ATTR(tt_aiclk_limit_max, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_HOST_AICLK_LIMIT, BH_TELEM_ATTR(tt_host_aiclk_limit, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_AICLK_ARB_MIN, BH_TELEM_ATTR(tt_aiclk_arb_min, bh_show_aiclk_arb) },
+	{ TELEMETRY_AICLK_ARB_MAX, BH_TELEM_ATTR(tt_aiclk_arb_max, bh_show_aiclk_arb) },
+	{ TELEMETRY_ENABLED_MIN_ARB, BH_TELEM_ATTR(tt_enabled_min_arb, bh_show_flag_names) },
+	{ TELEMETRY_ENABLED_MAX_ARB, BH_TELEM_ATTR(tt_enabled_max_arb, bh_show_flag_names) },
+	{ TELEMETRY_AICLK_PPM_INFO, BH_TELEM_ATTR(tt_aiclk_ppm_info, bh_show_aiclk_ppm_info) },
+	{ TELEMETRY_NOP_START_COUNT, BH_TELEM_ATTR(tt_nop_start_count, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_NOP_ON_DURATION, BH_TELEM_ATTR(tt_nop_on_duration, tt_sysfs_show_u32_dec) },
+
+	// Power and cooling
+	{ TELEMETRY_INPUT_POWER, BH_TELEM_ATTR(tt_input_power, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_BOARD_POWER_LIMIT, BH_TELEM_ATTR(tt_board_power_limit, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_GDDR_WEST_IO_POWER, BH_TELEM_ATTR(tt_gddr_west_io_power, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_GDDR_EAST_IO_POWER, BH_TELEM_ATTR(tt_gddr_east_io_power, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_FAN_SPEED, BH_TELEM_ATTR(tt_fan_speed, bh_show_fan_speed) },
+	{ TELEMETRY_THERM_TRIP_COUNT, BH_TELEM_ATTR(tt_therm_trip_count, tt_sysfs_show_u32_dec) },
+
+	// Enabled (not harvested) tiles and chip configuration
+	{ TELEMETRY_ENABLED_TENSIX_COL, BH_TELEM_ATTR(tt_enabled_tensix_col, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 1, 32) },
+	{ TELEMETRY_ENABLED_ETH, BH_TELEM_ATTR(tt_enabled_eth, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 1, 32) },
+	{ TELEMETRY_ENABLED_GDDR, BH_TELEM_ATTR(tt_enabled_gddr, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 1, 32) },
+	{ TELEMETRY_ENABLED_L2CPU, BH_TELEM_ATTR(tt_enabled_l2cpu, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 1, 32) },
+	{ TELEMETRY_PCIE_USAGE, BH_TELEM_ATTR(tt_pcie_usage, bh_show_pcie_usage) },
+	{ TELEMETRY_NOC_TRANSLATION, BH_TELEM_ATTR(tt_noc_translation, tt_sysfs_show_u32_dec) },
+
+	// Ethernet: heartbeats in the lower half, link state in the upper.
+	{ TELEMETRY_ETH_LIVE_STATUS, BH_TELEM_ATTR(tt_eth_heartbeat, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 1, 16) },
+	{ TELEMETRY_ETH_LIVE_STATUS, BH_TELEM_ATTR(tt_eth_link_up, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(16, 1, 1, 16) },
+
+	// GDDR.  GDDR_STATUS and GDDR_UNCORR_ERRS interleave two flags per
+	// instance.
+	{ TELEMETRY_GDDR_SPEED, BH_TELEM_ATTR(tt_gddr_speed, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_GDDR_STATUS, BH_TELEM_ATTR(tt_gddr_training_complete, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 2, 8) },
+	{ TELEMETRY_GDDR_STATUS, BH_TELEM_ATTR(tt_gddr_error, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(1, 1, 2, 8) },
+	{ TELEMETRY_GDDR_STATUS, BH_TELEM_ATTR(tt_gddr_bist_complete, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(16, 1, 2, 8) },
+	{ TELEMETRY_GDDR_STATUS, BH_TELEM_ATTR(tt_gddr_bist_failed, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(17, 1, 2, 8) },
+	{ TELEMETRY_GDDR_TEMP, BH_TELEM_ATTR(tt_gddr_temp_bottom, tt_sysfs_show_fields_dec),
+	  BH_GDDR_PAIR_FIELDS(0, 8) },
+	{ TELEMETRY_GDDR_TEMP, BH_TELEM_ATTR(tt_gddr_temp_top, tt_sysfs_show_fields_dec),
+	  BH_GDDR_PAIR_FIELDS(8, 8) },
+	{ TELEMETRY_MAX_GDDR_TEMP, BH_TELEM_ATTR(tt_max_gddr_temp, tt_sysfs_show_u32_dec) },
+	{ TELEMETRY_GDDR_CORR_ERRS, BH_TELEM_ATTR(tt_gddr_corr_rd_errs, tt_sysfs_show_fields_dec),
+	  BH_GDDR_PAIR_FIELDS(0, 8) },
+	{ TELEMETRY_GDDR_CORR_ERRS, BH_TELEM_ATTR(tt_gddr_corr_wr_errs, tt_sysfs_show_fields_dec),
+	  BH_GDDR_PAIR_FIELDS(8, 8) },
+	{ TELEMETRY_GDDR_UNCORR_ERRS, BH_TELEM_ATTR(tt_gddr_uncorr_rd_errs, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(0, 1, 2, 8) },
+	{ TELEMETRY_GDDR_UNCORR_ERRS, BH_TELEM_ATTR(tt_gddr_uncorr_wr_errs, tt_sysfs_show_bitlist),
+	  TT_SYSFS_FIELDS(1, 1, 2, 8) },
 };
 
 static const struct hwmon_channel_info *bh_hwmon_channel_info[] = {
-	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL | HWMON_T_MAX),
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL | HWMON_T_MAX | HWMON_T_CRIT),
 	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL | HWMON_I_MAX),
 	HWMON_CHANNEL_INFO(curr, HWMON_C_INPUT | HWMON_C_LABEL | HWMON_C_MAX),
 	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_LABEL | HWMON_P_MAX),

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include "ioctl.h"
@@ -19,6 +20,8 @@
 #include "enumeration.h"
 #include "test_failure.h"
 #include "tlbs.h"
+
+std::string ResetDevice(const EnumeratedDevice &dev, int fd);
 
 namespace
 {
@@ -272,6 +275,53 @@ void VerifyImportMovesData(const EnumeratedDevice &initiator, const EnumeratedDe
         THROW_TEST_FAILURE("UNIMPORT_DMABUF of a live import failed");
 }
 
+// The IMPORT_REVOKED record for imp among the records fd has not read yet.
+bool revoked_event_delivered(int fd, const tenstorrent_import_dmabuf &imp)
+{
+    std::vector<tenstorrent_event> events(256);
+    tenstorrent_read_events r{};
+    r.argsz = sizeof(r);
+    r.capacity = events.size();
+    r.events_ptr = reinterpret_cast<uintptr_t>(events.data());
+    if (ioctl(fd, TENSTORRENT_IOCTL_READ_EVENTS, &r) != 0)
+        THROW_TEST_FAILURE("READ_EVENTS ioctl failed");
+
+    for (uint32_t i = 0; i < r.count; i++) {
+        const tenstorrent_event &e = events[i];
+        if (e.type == TENSTORRENT_EVENT_TYPE_IMPORT_REVOKED &&
+            e.data[0] == (uint32_t)imp.dma_address && e.data[1] == imp.dma_address >> 32 &&
+            e.data[2] == (uint32_t)imp.size && e.data[3] == imp.size >> 32)
+            return true;
+    }
+    return false;
+}
+
+// Resetting the exporter revokes the import instead of being refused. The
+// importer is told, cannot import the dead dma-buf again, and can still drop
+// the dead import.
+void VerifyExporterResetRevokes(const EnumeratedDevice &initiator, const EnumeratedDevice &target)
+{
+    DevFd init_fd(initiator.path);
+    DevFd target_fd(target.path);
+    DmabufFd dmabuf(export_window(target_fd.get(), allocate_window(target_fd.get())));
+
+    tenstorrent_import_dmabuf imp;
+    if (try_import(init_fd.get(), dmabuf.get(), &imp) != 0)
+        THROW_TEST_FAILURE("IMPORT_DMABUF of a peer's exported window failed");
+
+    ResetDevice(target, target_fd.get());
+
+    if (!revoked_event_delivered(init_fd.get(), imp))
+        THROW_TEST_FAILURE("No IMPORT_REVOKED record after the exporter's reset");
+
+    tenstorrent_import_dmabuf again;
+    if (try_import(init_fd.get(), dmabuf.get(), &again) != -1 || errno != ENODEV)
+        THROW_TEST_FAILURE("IMPORT_DMABUF of a revoked export did not fail with ENODEV");
+
+    if (try_unimport(init_fd.get(), imp.id) != 0)
+        THROW_TEST_FAILURE("UNIMPORT_DMABUF of a revoked import failed");
+}
+
 } // namespace
 
 // Imports a window of target into initiator; with one device, target is
@@ -293,4 +343,15 @@ void TestImportDmabuf(const EnumeratedDevice &initiator, const EnumeratedDevice 
     VerifyImportHoldsWindow(initiator, target, false);
     if (initiator.type == Blackhole && target.type == Blackhole)
         VerifyImportMovesData(initiator, target);
+}
+
+// Resets target. The caller's paths to it may be stale afterwards.
+void TestImportDmabufReset(const EnumeratedDevice &initiator, const EnumeratedDevice &target)
+{
+    if (target.type != Blackhole || !import_supported(initiator)) {
+        std::cout << "Skipping import reset test: needs an import into a Blackhole\n";
+        return;
+    }
+
+    VerifyExporterResetRevokes(initiator, target);
 }

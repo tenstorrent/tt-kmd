@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/dma-resv.h>
 
+#include "chardev.h"
 #include "chardev_private.h"
 #include "device.h"
 #include "memory.h"
@@ -1188,6 +1189,15 @@ MODULE_IMPORT_NS("DMA_BUF");
 MODULE_IMPORT_NS(DMA_BUF);
 #endif
 
+// Only an IOMMU that translates a device's DMA can take a mapping away from it:
+// the device addresses the bus directly, so without one an unmap stops nothing.
+static bool tt_dma_is_translated(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+	return domain && (domain->type & __IOMMU_DOMAIN_PAGING);
+}
+
 // Private data for a dma-buf that exports a TLB window's BAR aperture.
 struct tt_tlb_dmabuf {
 	struct tenstorrent_device *tt_dev;
@@ -1205,6 +1215,10 @@ static int tt_tlb_dmabuf_attach(struct dma_buf *dmabuf, struct dma_buf_attachmen
 	// importer must be able to consume peer resources (peer-to-peer DMA).
 	if (!attach->peer2peer)
 		return -EOPNOTSUPP;
+
+	// Unlocked read: a revoke racing with this is caught by pin and map.
+	if (READ_ONCE(((struct tt_tlb_dmabuf *)dmabuf->priv)->revoked))
+		return -ENODEV;
 
 	return 0;
 }
@@ -1265,6 +1279,7 @@ static struct sg_table *tt_tlb_dmabuf_map(struct dma_buf_attachment *attach, enu
 		off += len;
 	}
 
+	atomic_inc(&priv->tt_dev->dmabuf_mappings);
 	return sgt;
 }
 
@@ -1275,6 +1290,15 @@ static void tt_tlb_dmabuf_unmap(struct dma_buf_attachment *attach, struct sg_tab
 	dma_unmap_resource(attach->dev, sg_dma_address(sgt->sgl), priv->size, dir, 0);
 	sg_free_table(sgt);
 	kfree(sgt);
+
+	// The DMA API may batch IOTLB invalidations, leaving the importer able to
+	// reach the window for milliseconds. A reset waits on dmabuf_mappings to
+	// know no importer can, so flush before counting this mapping as gone.
+	if (tt_dma_is_translated(attach->dev))
+		iommu_flush_iotlb_all(iommu_get_domain_for_dev(attach->dev));
+
+	if (atomic_dec_and_test(&priv->tt_dev->dmabuf_mappings))
+		wake_up_all(&priv->tt_dev->dmabuf_unmap_waitqueue);
 }
 
 static int tt_tlb_dmabuf_pin(struct dma_buf_attachment *attach)
@@ -1475,17 +1499,6 @@ void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev)
 	mutex_unlock(&tt_dev->dmabuf_export_lock);
 }
 
-bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
-{
-	bool any;
-
-	mutex_lock(&tt_dev->dmabuf_export_lock);
-	any = !list_empty(&tt_dev->dmabuf_exports);
-	mutex_unlock(&tt_dev->dmabuf_export_lock);
-
-	return any;
-}
-
 // How many imports one fd may hold. Each pins kernel memory that is charged to
 // no process, and takes a range of the device's bus address space.
 #define TT_MAX_DMABUF_IMPORTS 1024
@@ -1495,18 +1508,12 @@ struct tt_dmabuf_import {
 	struct list_head list;		// node in chardev_private.dmabuf_imports
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;		// NULL once revoked; guarded by dmabuf->resv
+	struct tenstorrent_device *tt_dev;	// the importing device
+	dma_addr_t dma_address;		// what IMPORT_DMABUF returned
+	u64 size;
 	u32 id;
 	bool pinned;
 };
-
-// Only an IOMMU that translates the device's DMA can take an import away: the
-// chip addresses the bus directly, so without one an unmap stops nothing.
-static bool tt_dma_is_translated(struct device *dev)
-{
-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-
-	return domain && (domain->type & __IOMMU_DOMAIN_PAGING);
-}
 
 // Unmaps and returns only once the device can no longer reach the buffer. The
 // DMA API may batch IOTLB invalidations, which would leave the translation
@@ -1524,15 +1531,25 @@ static void tt_dmabuf_import_unmap(struct tt_dmabuf_import *imp)
 
 // The exporter is moving or revoking the buffer. A device's DMA cannot be
 // paused to wait for a new mapping, so the mapping is dropped for good, within
-// the call as dma_buf_invalidate_mappings() requires.
+// the call as dma_buf_invalidate_mappings() requires, and userspace is told.
+// Imports are per fd but events are per device, so the record names the import
+// by its bus address.
 static void tt_dmabuf_import_invalidate(struct dma_buf_attachment *attach)
 {
 	struct tt_dmabuf_import *imp = attach->importer_priv;
+	struct tenstorrent_event event = {
+		.type = TENSTORRENT_EVENT_TYPE_IMPORT_REVOKED,
+		.data = { lower_32_bits(imp->dma_address), upper_32_bits(imp->dma_address),
+			  lower_32_bits(imp->size), upper_32_bits(imp->size) },
+	};
 
 	dma_resv_assert_held(attach->dmabuf->resv);
 
-	if (imp->sgt)
-		tt_dmabuf_import_unmap(imp);
+	if (!imp->sgt)
+		return;
+
+	tt_dmabuf_import_unmap(imp);
+	tenstorrent_push_event(imp->tt_dev, &event);
 }
 
 static const struct dma_buf_attach_ops tt_dmabuf_import_ops = {
@@ -1684,8 +1701,11 @@ long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import
 	if (ret)
 		goto err_unmap;
 
-	in.dma_address = sg_dma_address(sgt->sgl);
-	in.size = dmabuf->size;
+	imp->tt_dev = tt_dev;
+	imp->dma_address = sg_dma_address(sgt->sgl);
+	imp->size = dmabuf->size;
+	in.dma_address = imp->dma_address;
+	in.size = imp->size;
 	dma_resv_unlock(dmabuf->resv);
 
 	imp->id = id;
@@ -1757,6 +1777,67 @@ void tenstorrent_release_dmabuf_imports(struct chardev_private *priv)
 	}
 }
 
+// Whether the importer is known to stop reaching the buffer within bounded time
+// of dma_buf_invalidate_mappings(). Before Linux 7.1 a move_notify op promised
+// nothing: pinned RDMA importers only log a warning and keep their mapping, so
+// only this driver's own imports are trusted there.
+static bool tt_dmabuf_attach_revocable(struct dma_buf_attachment *attach)
+{
+	if (!tt_dma_is_translated(attach->dev))
+		return false;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	return dma_buf_attach_revocable(attach);
+#else
+	return attach->importer_ops == &tt_dmabuf_import_ops;
+#endif
+}
+
+static bool tt_tlb_dmabufs_revocable(struct tenstorrent_device *tt_dev)
+{
+	struct dma_buf_attachment *attach;
+	struct tt_tlb_dmabuf *exp;
+	bool revocable = true;
+
+	lockdep_assert_held(&tt_dev->dmabuf_export_lock);
+
+	list_for_each_entry(exp, &tt_dev->dmabuf_exports, list) {
+		dma_resv_lock(exp->dmabuf->resv, NULL);
+		list_for_each_entry(attach, &exp->dmabuf->attachments, node)
+			revocable &= tt_dmabuf_attach_revocable(attach);
+		dma_resv_unlock(exp->dmabuf->resv);
+	}
+
+	return revocable;
+}
+
+// How long a reset waits for importers to unmap revoked exports.
+#define TT_REVOKE_UNMAP_TIMEOUT (5 * HZ)
+
+int tenstorrent_revoke_tlb_dmabufs_for_reset(struct tenstorrent_device *tt_dev)
+{
+	bool revocable;
+
+	mutex_lock(&tt_dev->dmabuf_export_lock);
+	revocable = tt_tlb_dmabufs_revocable(tt_dev);
+	mutex_unlock(&tt_dev->dmabuf_export_lock);
+
+	if (!revocable)
+		return -EBUSY;
+
+	// An importer that cannot be revoked may map after the check. It keeps
+	// its mapping, so the wait below times out and the reset is refused.
+	tenstorrent_revoke_tlb_dmabufs(tt_dev);
+
+	// Waiting for unmaps covers the importers' fences too: every importer here
+	// is IOMMU-translated, and an unmapped, flushed mapping reaches nothing.
+	if (!wait_event_timeout(tt_dev->dmabuf_unmap_waitqueue,
+				atomic_read(&tt_dev->dmabuf_mappings) == 0,
+				TT_REVOKE_UNMAP_TIMEOUT))
+		return -ETIMEDOUT;
+
+	return 0;
+}
+
 #else /* LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) */
 
 long ioctl_export_tlb_dmabuf(struct chardev_private *priv, struct tenstorrent_export_tlb_dmabuf __user *arg)
@@ -1768,9 +1849,9 @@ void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev)
 {
 }
 
-bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev)
+int tenstorrent_revoke_tlb_dmabufs_for_reset(struct tenstorrent_device *tt_dev)
 {
-	return false;
+	return 0;
 }
 
 long ioctl_import_dmabuf(struct chardev_private *priv, struct tenstorrent_import_dmabuf __user *arg)

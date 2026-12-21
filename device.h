@@ -113,6 +113,8 @@ struct tenstorrent_device {
 
 	struct list_head dmabuf_exports;
 	struct mutex dmabuf_export_lock;
+	atomic_t dmabuf_mappings;		// Importer mappings of dmabuf_exports
+	wait_queue_head_t dmabuf_unmap_waitqueue;	// Woken when dmabuf_mappings drops to 0
 
 	struct mutex arc_msg_mutex; // Always innermost; don't take reset_rwsem while holding.
 	struct list_head arc_msg_queue;	// SW queue of chardev_private, via chardev_msg.queue_node

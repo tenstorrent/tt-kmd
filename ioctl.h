@@ -462,9 +462,14 @@ struct tenstorrent_power_state {
  * importers that pin the mapping are accepted.
  *
  * Resetting the device under in-flight P2P DMA can wedge the host hard enough
- * to require out-of-band recovery, and a pin-only importer cannot be revoked to
- * prevent the in-flight DMA. RESET_DEVICE is therefore refused with -EBUSY
- * while any export is live.
+ * to require out-of-band recovery, so a destructive RESET_DEVICE first revokes
+ * every export and waits until no importer can reach it. A revoked export
+ * stays dead; export the window again after the reset. If an importer cannot
+ * be revoked, RESET_DEVICE returns -EBUSY and revokes nothing: one whose DMA no
+ * IOMMU translates, a pin-only importer, and, before Linux 7.1, any importer
+ * other than IMPORT_DMABUF. If importers do not unmap within 5 seconds, for
+ * instance because one that cannot be revoked mapped an export during the
+ * reset, it returns -ETIMEDOUT with the exports already revoked.
  *
  * An export pins its window: FREE_TLB or close() of the owning fd does not
  * return the window to the allocation pool while the export is live, so the
@@ -504,15 +509,15 @@ struct tenstorrent_export_tlb_dmabuf {
  *
  * The import holds a reference on the dma-buf, so the buffer stays allocated
  * until the import is removed with UNIMPORT_DMABUF or this fd is closed,
- * whatever the exporting process does with its own fds. While an exported TLB
- * window is imported, a destructive RESET_DEVICE of its device returns -EBUSY
- * (see EXPORT_TLB_DMABUF). Imports are dropped when this device is removed,
- * and when a reset of this device invalidates this fd.
+ * whatever the exporting process does with its own fds. Imports are dropped
+ * when this device is removed, and when a reset of this device invalidates
+ * this fd.
  *
  * If the exporter moves or revokes the buffer, for instance because its device
- * is removed, the mapping is removed for good and this device's later DMA to
- * it faults in the IOMMU. The import stays until UNIMPORT_DMABUF; import the
- * dma-buf again to reach the buffer.
+ * is reset or removed, the mapping is removed for good, this device's later DMA
+ * to it faults in the IOMMU, and this device gets a
+ * TENSTORRENT_EVENT_TYPE_IMPORT_REVOKED record (see READ_EVENTS). The import
+ * stays until UNIMPORT_DMABUF; import the dma-buf again to reach the buffer.
  *
  * An import can only be taken away if an IOMMU translates this device's DMA,
  * so without one, and on Linux < 5.8, this returns -EOPNOTSUPP. One fd holds
@@ -645,6 +650,10 @@ struct tenstorrent_noc_io {
 // tt-system-firmware's device_events.h) and passed through without
 // interpretation.  The driver's own types are 0x8000 and up.
 #define TENSTORRENT_EVENT_TYPE_FW_EVENTS_LOST		0x8000	// data[0]: firmware records lost
+// An import of this device was revoked (see IMPORT_DMABUF).  data[0..1]: its
+// dma_address, data[2..3]: its size, low word first.  Every fd of the device
+// sees it, whichever fd holds the import.
+#define TENSTORRENT_EVENT_TYPE_IMPORT_REVOKED		0x8001
 
 /**
  * struct tenstorrent_event - One device event record

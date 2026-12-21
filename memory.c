@@ -37,6 +37,12 @@
 #define dma_buf_invalidate_mappings(dmabuf) dma_buf_move_notify(dmabuf)
 #endif
 
+// In 7.4:
+// c911e7ebebf5 renamed is_vm_hugetlb_page() to vma_is_hugetlb()
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 4, 0)
+#define vma_is_hugetlb(vma) is_vm_hugetlb_page(vma)
+#endif
+
 // Compatibility for kernels < 5.8 (mmap_sem vs mmap_lock)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
 #define mmap_read_lock(mm)       down_read(&(mm)->mmap_sem)
@@ -223,7 +229,7 @@ static int check_no_private_file_mapping(struct mm_struct *mm, unsigned long sta
 		return -EINTR;
 
 	for (vma = find_vma(mm, start); vma && vma->vm_start < end; vma = find_vma(mm, vma->vm_end)) {
-		if (vma->vm_file && !vma_is_anonymous(vma) && !is_vm_hugetlb_page(vma) &&
+		if (vma->vm_file && !vma_is_anonymous(vma) && !vma_is_hugetlb(vma) &&
 		    (vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE) {
 			ret = -EXDEV;
 			break;

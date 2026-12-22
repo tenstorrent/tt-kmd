@@ -369,6 +369,9 @@ struct tenstorrent_configure_tlb {
  *
  * A previously registered action can be cleared by setting @enabled to 0.
  *
+ * The driver reads the address back after the write, so the fd must hold a
+ * power vote covering the target; see TENSTORRENT_IOCTL_SET_NOC_CLEANUP2.
+ *
  * This sets action 0 of TENSTORRENT_IOCTL_SET_NOC_CLEANUP2, without
  * TENSTORRENT_NOC_CLEANUP_WAIT.
  *

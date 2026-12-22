@@ -1642,6 +1642,7 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 		return;
 
 	bitmap_zero(pending, TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES);
+	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
 	for (i = 0; i < TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES; i++) {
 		e = &priv->noc_cleanup[i];
@@ -1654,13 +1655,12 @@ static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 		if (!e->enabled)
 			continue;
 
+		// Reading back all-ones is expected if all-ones was written.
 		if (e->wait)
 			__set_bit(i, pending);
 		else if (noc_cleanup_read32(tt_dev, e, e->addr) == U32_MAX && e->data != U32_MAX)
 			goto unreachable;
 	}
-
-	deadline = jiffies + msecs_to_jiffies(timeout_ms);
 
 	for (;;) {
 		for_each_set_bit(i, pending, TENSTORRENT_NOC_CLEANUP_MAX_ENTRIES) {

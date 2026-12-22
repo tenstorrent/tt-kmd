@@ -258,7 +258,6 @@ public:
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
             tenstorrent_pin_pages pin{};
             pin.in.output_size_bytes = sizeof(pin.out);
-            pin.in.flags = dev.iommu_translated ? 0 : TENSTORRENT_PIN_PAGES_CONTIGUOUS;
             pin.in.virtual_address = reinterpret_cast<uintptr_t>(buf);
             pin.in.size = pin_size;
             if (buf == MAP_FAILED || ioctl(fd.get(), TENSTORRENT_IOCTL_PIN_PAGES, &pin) != 0)
@@ -432,6 +431,15 @@ void TestNocCleanup(const EnumeratedDevice &dev)
 {
     VerifyOldIoctl(dev);
     VerifyBadArgs(dev);
+
+    // The remaining cases pin 16 MiB, which without an IOMMU must be
+    // physically contiguous and almost never is.
+    if (!dev.iommu_translated)
+    {
+        std::cout << "IOMMU translation is not enabled, NOC cleanup wait tests skipped.\n";
+        return;
+    }
+
     VerifyWaitAcknowledged(dev, 1);
     VerifyWaitAcknowledged(dev, 3);
     VerifyTimeout(dev);

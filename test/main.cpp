@@ -30,6 +30,8 @@ void TestSmcMsg(const EnumeratedDevice &dev);
 void TestNocIo(const EnumeratedDevice &dev);
 void TestEvents(const EnumeratedDevice &dev);
 void TestEventsReset(const EnumeratedDevice &dev);
+void TestNocCleanup(const EnumeratedDevice &dev);
+void TestNocCleanupReset(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
@@ -80,6 +82,7 @@ int main(int argc, char *argv[])
         TestSmcMsg(d);
         TestEvents(d);
         TestDeviceRelease(d);
+        TestNocCleanup(d);
 
         at_least_one_device = true;
     }
@@ -100,8 +103,10 @@ int main(int argc, char *argv[])
     if (allow_reset) {
         for (const auto &d : EnumerateDevices())
             TestEventsReset(d);
+        for (const auto &d : EnumerateDevices())
+            TestNocCleanupReset(d);
     } else {
-        std::cout << "Skipping event reset test: run with --reset to allow a device reset\n";
+        std::cout << "Skipping reset tests: run with --reset to allow a device reset\n";
     }
 
     return 0;

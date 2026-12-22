@@ -58,6 +58,13 @@ std::string readlink_str(const std::string &link_name);
 
 std::string sysfs_dir_for_bdf(PciBusDeviceFunction bdf);
 
+// IRQs of the device's MSI or MSI-X vectors, ascending, which for
+// multi-message MSI is vector order. Empty without MSI or MSI-X.
+std::vector<unsigned int> msi_irqs(PciBusDeviceFunction bdf);
+
+// Interrupts taken so far on irq, summed over CPUs, from /proc/interrupts.
+unsigned long long interrupt_count(unsigned int irq);
+
 unsigned page_size();
 
 int make_anonymous_temp();

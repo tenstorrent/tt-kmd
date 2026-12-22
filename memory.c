@@ -989,6 +989,24 @@ bool tenstorrent_is_dma_source(struct chardev_private *priv, u64 addr, u64 size)
 	return false;
 }
 
+// The kernel address of [offset, offset + size) in the fd's DMA buffer
+// buf_index, or NULL if the fd has no such buffer or the range doesn't fit in
+// it. The buffer lasts until the fd is released or the device removed. Caller
+// holds priv->mutex.
+void *tenstorrent_dma_buf_kaddr(struct chardev_private *priv, u8 buf_index, u64 offset, u64 size)
+{
+	struct dmabuf *dmabuf;
+	u64 end;
+
+	lockdep_assert_held(&priv->mutex);
+
+	dmabuf = lookup_dmabuf_by_index(priv, buf_index);
+	if (!dmabuf || check_add_overflow(offset, size, &end) || end > dmabuf->size)
+		return NULL;
+
+	return dmabuf->ptr + offset;
+}
+
 long ioctl_map_peer_bar(struct chardev_private *priv,
 			struct tenstorrent_map_peer_bar __user *arg) {
 

@@ -344,6 +344,7 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 	INIT_LIST_HEAD(&tt_dev->arc_msg_queue);
 	INIT_LIST_HEAD(&tt_dev->dmabuf_exports);
 	INIT_DELAYED_WORK(&tt_dev->power_down_work, tenstorrent_power_down_work_func);
+	tenstorrent_counter_wait_init(tt_dev);
 
 	// Both DMA masks come from the device class; the reasons for each chip's
 	// numbers are next to them in the class definitions. The
@@ -476,6 +477,7 @@ static void tenstorrent_pci_remove(struct pci_dev *dev)
 	// goes.
 	if (tt_dev->dev_class->dma_quiesce)
 		tt_dev->dev_class->dma_quiesce(tt_dev, reachable);
+	tenstorrent_counter_wait_fail_all(tt_dev);
 
 	// Quiesce the hardware.  Interrupts go first, as in suspend: a
 	// device-class interrupt handler may schedule work, which
@@ -551,12 +553,13 @@ static int tenstorrent_suspend(struct device *dev) {
 	cancel_delayed_work_sync(&tt_dev->power_down_work);
 	tenstorrent_revoke_tlb_dmabufs(tt_dev);
 
-	// Resume brings DMA back once firmware is ready for it.
-	if (tt_dev->dev_class->dma_quiesce) {
-		down_write(&tt_dev->reset_rwsem);
+	// Resume brings DMA back once firmware is ready for it. Counter waits
+	// are failed: the device stops sending the MSIs that end them.
+	down_write(&tt_dev->reset_rwsem);
+	if (tt_dev->dev_class->dma_quiesce)
 		tt_dev->dev_class->dma_quiesce(tt_dev, true);
-		up_write(&tt_dev->reset_rwsem);
-	}
+	tenstorrent_counter_wait_fail_all(tt_dev);
+	up_write(&tt_dev->reset_rwsem);
 
 	// Device-class cleanup may need to drain work scheduled by its IRQ
 	// handler before firmware is suspended. free_irq() prevents a late MSI

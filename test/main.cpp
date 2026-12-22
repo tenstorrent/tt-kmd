@@ -29,6 +29,8 @@ void TestExcl(const EnumeratedDevice &dev);
 void TestSmcMsg(const EnumeratedDevice &dev);
 void TestNocIo(const EnumeratedDevice &dev);
 void TestDmaWrite(const EnumeratedDevice &dev);
+void TestCounterWait(const EnumeratedDevice &dev);
+void TestMsiTarget(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
@@ -59,6 +61,8 @@ int main(int argc, char *argv[])
         TestTlbExport(d);
         TestNocIo(d);
         TestDmaWrite(d);
+        TestMsiTarget(d);
+        TestCounterWait(d);
         TestMappingsDebugfs(d);
         TestProcfsPids(d);
         TestExcl(d);

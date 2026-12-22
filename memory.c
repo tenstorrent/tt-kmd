@@ -43,6 +43,12 @@
 #define vma_is_hugetlb(vma) is_vm_hugetlb_page(vma)
 #endif
 
+// In 5.10:
+// aae4c8e27bd7 renamed iommu_flush_tlb_all() to iommu_flush_iotlb_all()
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#define iommu_flush_iotlb_all(domain) iommu_flush_tlb_all(domain)
+#endif
+
 // Compatibility for kernels < 5.8 (mmap_sem vs mmap_lock)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
 #define mmap_read_lock(mm)       down_read(&(mm)->mmap_sem)
@@ -438,6 +444,10 @@ static void unpin_pinned_page_range(struct chardev_private *priv,
 	dma_unmap_sgtable(&priv->device->pdev->dev, &pinning->dma_mapping, dir, 0);
 	free_chained_sgt(&pinning->dma_mapping);
 
+	// The pin may be the last reference to these pages.  Make sure the device
+	// can no longer reach them before it is dropped.
+	tenstorrent_flush_iotlb(&priv->device->pdev->dev);
+
 	unpin_user_pages_dirty_lock(pinning->pages, pinning->page_count, !pinning->read_only);
 	vfree(pinning->pages);
 
@@ -661,6 +671,27 @@ bool is_iommu_translated(struct device *dev)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	return domain && domain->type != IOMMU_DOMAIN_IDENTITY;
+}
+
+// Invalidate the IOMMU's cached translations for the device, synchronously.
+//
+// After an unmap the DMA API may defer this (lazy mode, the default; IOMMU
+// group type DMA-FQ).  The page-table entry is gone, but a translation the
+// device used recently stays cached until a timer flushes it, about 10 ms
+// later, and until then device DMA still reaches the page.  Device DMA is
+// under the control of whoever has the device open, so memory must not go back
+// to the page allocator while a cached translation can reach it.  Call this
+// after the unmap and before the free.
+//
+// The flush covers the whole domain.  It is redundant in strict mode, where
+// the unmap has already invalidated.  It does nothing where the IOMMU driver
+// has no flush_iotlb_all (Intel before 5.11).
+void tenstorrent_flush_iotlb(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+	if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
+		iommu_flush_iotlb_all(domain);
 }
 
 static bool is_pin_pages_size_safe(u64 size)
@@ -903,6 +934,8 @@ err_teardown_iatu:
 	teardown_outbound_iatu(priv, iatu_region);
 err_dma_unmap:
 	dma_unmap_sgtable(&priv->device->pdev->dev, &dma_mapping, dir, 0);
+	// The pages were mapped, if briefly: as in unpin_pinned_page_range.
+	tenstorrent_flush_iotlb(&priv->device->pdev->dev);
 err_free_sgt:
 	free_chained_sgt(&dma_mapping);
 err_unpin_pages:

@@ -683,7 +683,8 @@ static long set_noc_cleanup(struct chardev_private *priv, const struct tenstorre
 	if (data->addr & 0x3)
 		return -EINVAL;
 
-	// All-ones is what a read of an unreachable device returns, so it
+	// A read returns all-ones when the device is off the bus or the NOC read
+	// never completes (a hung NOC or an unreachable target), so all-ones
 	// cannot be an acknowledgement.
 	if (wait && ((data->wait_addr & 0x3) || data->wait_value == U32_MAX))
 		return -EINVAL;

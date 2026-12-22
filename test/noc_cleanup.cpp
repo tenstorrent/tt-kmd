@@ -12,10 +12,14 @@
 // Verify that an unacknowledged action makes close() give up after
 // noc_cleanup_timeout_ms and release the pages.
 // Verify that an all-ones read makes close() give up at once.
+// Verify that close() neither writes nor waits if the device was reset since
+// the fd was opened.  TestNocCleanupReset resets the device, and runs only if
+// allowed (ttkmd_test --reset).
 
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +35,7 @@
 
 #include "devfd.h"
 #include "enumeration.h"
+#include "reset.h"
 #include "test_failure.h"
 #include "tlbs.h"
 #include "util.h"
@@ -425,6 +430,40 @@ void VerifyUnreachable(const EnumeratedDevice &dev)
     std::cout << "NOC cleanup: all-ones close() returned after " << ms << " ms\n";
 }
 
+// Close an fd that was opened, and registered a WAIT action, before a reset.
+void VerifyReset(const EnumeratedDevice &dev)
+{
+    Target t = targets(dev)[0];
+    EnumeratedDevice after = dev;
+
+    auto old_fd = std::make_unique<DevFd>(dev.path);
+    if (set_noc_cleanup2(old_fd->get(), wait_action(0, t)) != 0)
+        THROW_TEST_FAILURE("SET_NOC_CLEANUP2 rejected a valid WAIT action");
+
+    {
+        DevFd resetter(dev.path);
+        after.path = ResetDevice(dev, resetter.get());
+    }
+
+    // The old fd's power vote ended with the reset.  Without another, a
+    // cleanup write that should not happen would hang the device.
+    DevFd powered(after.path);
+
+    write32(after, t, 0, 0);
+    write32(after, t, 4, attached);
+
+    auto start = Clock::now();
+    old_fd.reset();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+
+    if (read32(after, t, 0) != 0)
+        THROW_TEST_FAILURE("close() of a pre-reset fd performed its cleanup write");
+    if (ms >= long(timeout_ms()))
+        THROW_TEST_FAILURE("close() of a pre-reset fd waited for an acknowledgement");
+
+    std::cout << "NOC cleanup: pre-reset close() returned after " << ms << " ms\n";
+}
+
 } // namespace
 
 void TestNocCleanup(const EnumeratedDevice &dev)
@@ -444,4 +483,10 @@ void TestNocCleanup(const EnumeratedDevice &dev)
     VerifyWaitAcknowledged(dev, 3);
     VerifyTimeout(dev);
     VerifyUnreachable(dev);
+}
+
+// Resets the device.  The caller's paths to it may be stale afterwards.
+void TestNocCleanupReset(const EnumeratedDevice &dev)
+{
+    VerifyReset(dev);
 }

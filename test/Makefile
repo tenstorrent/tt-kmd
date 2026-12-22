@@ -17,7 +17,7 @@ TEST_SOURCES := get_driver_info.cpp get_device_info.cpp query_mappings.cpp \
 	mappings_debugfs.cpp procfs_pids.cpp excl.cpp smc_msg.cpp noc_io.cpp events.cpp \
 	noc_cleanup.cpp
 
-CORE_SOURCES := enumeration.cpp util.cpp devfd.cpp main.cpp test_failure.cpp
+CORE_SOURCES := enumeration.cpp util.cpp devfd.cpp main.cpp reset.cpp test_failure.cpp
 SOURCES := $(CORE_SOURCES) $(TEST_SOURCES)
 
 BUILDDIR := build

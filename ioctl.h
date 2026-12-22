@@ -416,8 +416,8 @@ struct tenstorrent_set_noc_cleanup {
  * power vote counts until they finish, but the votes of fds that closed
  * before it do not, so the fd must hold a vote (SET_POWER_STATE, or an open
  * without O_APPEND) covering every block it writes to or reads from. On
- * Blackhole, any access to a clock-gated Tensix, or a read of GDDR while it is
- * in self-refresh, can hang the device. A DRAM core's L1 stays reachable.
+ * Blackhole, accessing a clock-gated Tensix, or reading GDDR while it is in
+ * self-refresh, can hang the device. A DRAM core's L1 stays reachable.
  *
  * @argsz: Must be sizeof(struct tenstorrent_set_noc_cleanup2).
  * @flags: 0 or TENSTORRENT_NOC_CLEANUP_WAIT.

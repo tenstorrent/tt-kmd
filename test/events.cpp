@@ -560,6 +560,9 @@ std::string device_path_at(const std::string &bdf)
 
 // Resets the device as tools/reset.c does.  Returns the device's path after
 // reset, which differs from the old one if the reset was a hotplug.
+} // namespace
+
+// Also used by smc_submit.cpp.
 std::string ResetDevice(const EnumeratedDevice &dev, int fd)
 {
     std::string bdf = dev.location.format();
@@ -602,6 +605,9 @@ std::string ResetDevice(const EnumeratedDevice &dev, int fd)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
+
+namespace
+{
 
 void VerifyReset(const EnumeratedDevice &dev)
 {

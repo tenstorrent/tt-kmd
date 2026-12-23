@@ -428,6 +428,11 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Install the RPM tools for the package scan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm rpm2cpio
+
       - name: Scan and publish to Cloudsmith
         uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release, commit 9a8a5ae8146de1994a25301ea4946aae13948a7a
         with:

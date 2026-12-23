@@ -12,6 +12,7 @@
 
 #include "ioctl.h"
 #include "msgqueue.h"
+#include "smcmsg.h"
 
 struct file;
 struct tenstorrent_device;
@@ -66,6 +67,12 @@ struct dmabuf {
 	u64 size;	// always a multiple of PAGE_SIZE
 	u8 index;
 	int outbound_iatu_region;
+
+	// SMC messages in flight that use this buffer, and whether its fd has
+	// closed.  Guarded by the device's smcmsg pool lock.
+	unsigned int smc_refs;
+	bool smc_orphaned;
+	struct list_head smc_free_node;
 };
 
 // This is our device-private data assocated with each open character device fd.
@@ -103,6 +110,8 @@ struct chardev_private {
 
 	struct mutex event_mutex;	// Serializes READ_EVENTS on this fd
 	u64 event_cursor;		// seq of the next event record to read; guarded by device event_lock
+
+	struct smcmsg_client smc;	// SMC messages and completions; guarded by the device's smcmsg pool lock
 
 	long open_reset_gen; // Reset generation at open time
 };

@@ -18,6 +18,7 @@
 #include "interrupt.h"
 #include "chardev.h"
 #include "device.h"
+#include "smcmsg.h"
 #include "module.h"
 #include "memory.h"
 #include "chardev_private.h"
@@ -416,6 +417,7 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 
 	debugfs_create_file("mappings", 0444, tt_dev->debugfs_root, tt_dev, &mappings_fops);
 	debugfs_create_atomic_t("arc_msg_skip_doorbell", 0600, tt_dev->debugfs_root, &tt_dev->arc_msg_skip_doorbell);
+	smcmsg_debugfs_init(tt_dev);
 
 	// Set initial low-power state via aggregation logic.
 	if (power_policy) {
@@ -542,6 +544,7 @@ void tt_dev_release(struct device *dev)
 	struct pci_dev *pdev = tt_dev->pdev;
 
 	pci_dev_put(pdev);
+	smcmsg_release(tt_dev);
 	kfree(tt_dev);
 }
 

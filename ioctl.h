@@ -32,6 +32,7 @@
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
 #define TENSTORRENT_IOCTL_READ_EVENTS		_IO(TENSTORRENT_IOCTL_MAGIC, 20)
+#define TENSTORRENT_IOCTL_SMC_SUBMIT		_IO(TENSTORRENT_IOCTL_MAGIC, 21)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -671,6 +672,108 @@ struct tenstorrent_read_events {
 	__u32 status;
 	__u32 reserved;
 	__u64 events_ptr;
+};
+
+// tenstorrent_smc_submit.flags
+#define TENSTORRENT_SMC_SUBMIT_NO_MSI	(1 << 0)	// Firmware raises no MSI; the driver polls.
+
+// tenstorrent_smc_submit.bulk_dir
+#define TENSTORRENT_SMC_BULK_NONE	0
+#define TENSTORRENT_SMC_BULK_IN		1	// Device writes the buffer.
+#define TENSTORRENT_SMC_BULK_OUT	2	// Device reads the buffer.
+
+#define TENSTORRENT_SMC_ARGS_MAX	96
+#define TENSTORRENT_SMC_RSP_MAX		96
+
+/**
+ * TENSTORRENT_IOCTL_SMC_SUBMIT - Submit an asynchronous SMC message
+ *
+ * The message protocol designed for Grendel: the driver owns a pool of
+ * message slots in host memory, and firmware answers each message in its own
+ * slot, in any order.  Opcodes, their argument and response structs, and
+ * their timeouts are defined by the opcode table in smc_msg_proto.h.
+ *
+ * SUBMIT queues the message and returns at once.  Its completion is read
+ * later with read() on the same fd: each read() returns one or more whole
+ * struct tenstorrent_smc_completion records, blocking until at least one is
+ * available unless the fd is O_NONBLOCK (then -EAGAIN).  A buffer smaller
+ * than one record is refused with -EINVAL.  poll() reports EPOLLIN |
+ * EPOLLRDNORM while completions are waiting.  @cookie is returned in the
+ * completion to match it to its message.
+ *
+ * Every submitted message completes exactly once: with the firmware's
+ * response (error 0, firmware status in status), or with error -ETIMEDOUT
+ * when firmware takes longer than the opcode's timeout, -EIO when firmware
+ * restarted or the device was reset, or -ENODEV when the device went away.
+ * Closing the fd discards its completions, delivered or not.
+ *
+ * An optional bulk buffer, for opcodes that move bulk data, is named by the
+ * buf_index of a buffer this fd allocated with ALLOCATE_DMA_BUF.  The buffer
+ * stays allocated while the device may still access it, even if the fd is
+ * closed first.  User space never supplies a device address.
+ *
+ * Errors:
+ * -EOPNOTSUPP: the opcode is not in the driver's opcode table.
+ * -EPERM: the opcode is kernel-only, or needs CAP_SYS_ADMIN.
+ * -EAGAIN: no message slot is free, or this fd already has 16 messages
+ *          outstanding.  Read completions and try again.
+ * -ENODEV: firmware does not support this protocol, or the device is not
+ *          ready.
+ * -EINVAL: malformed request, or a bulk buffer the opcode doesn't take or
+ *          that doesn't fit.
+ *
+ * @argsz: sizeof(struct tenstorrent_smc_submit).
+ * @flags: TENSTORRENT_SMC_SUBMIT_* bits.
+ * @opcode: Message opcode.
+ * @target: Chiplet to deliver to; 0 is the host-facing SMC.
+ * @bulk_dir: TENSTORRENT_SMC_BULK_*.
+ * @arg_len: Bytes used in @args, at most TENSTORRENT_SMC_ARGS_MAX.
+ * @reserved0: Must be 0.
+ * @bulk_buf_index: With a bulk buffer, the ALLOCATE_DMA_BUF index.
+ * @bulk_len: With a bulk buffer, the number of bytes; a multiple of 4.
+ * @bulk_offset: With a bulk buffer, the offset into it; a multiple of 4.
+ * @cookie: Returned in the completion.
+ * @args: Command arguments.
+ */
+struct tenstorrent_smc_submit {
+	__u32 argsz;
+	__u32 flags;
+	__u16 opcode;
+	__u8 target;
+	__u8 bulk_dir;
+	__u16 arg_len;
+	__u16 reserved0;
+	__u32 bulk_buf_index;
+	__u32 bulk_len;
+	__u64 bulk_offset;
+	__u64 cookie;
+	__u8 args[TENSTORRENT_SMC_ARGS_MAX];
+};
+
+/**
+ * struct tenstorrent_smc_completion - read() from the fd after SMC_SUBMIT
+ *
+ * @cookie: As submitted.
+ * @error: 0 if firmware answered, else a negative errno (see SMC_SUBMIT).
+ * @status: Firmware's status code when @error is 0: 0 for success, 1-255
+ *          generic, 256 and up specific to the opcode.
+ * @opcode: As submitted.
+ * @rsp_len: Bytes used in @rsp.
+ * @bulk_actual: Bulk bytes the device actually moved.
+ * @fw_elapsed_us: Firmware's time from dispatch to completion.
+ * @reserved: 0.
+ * @rsp: Response struct for the opcode.
+ */
+struct tenstorrent_smc_completion {
+	__u64 cookie;
+	__s32 error;
+	__u32 status;
+	__u16 opcode;
+	__u16 rsp_len;
+	__u32 bulk_actual;
+	__u32 fw_elapsed_us;
+	__u32 reserved;
+	__u8 rsp[TENSTORRENT_SMC_RSP_MAX];
 };
 
 #endif

@@ -30,6 +30,13 @@ struct blackhole_device {
 	u32 event_ring_rptr;		// Firmware seq of the next record to read
 	u32 event_ring_overflow;	// Firmware's overflow count as last read
 	struct tenstorrent_event event_batch[TT_EVENT_RING_SIZE];	// One drain's records
+
+	// SMC messaging doorbell mailbox in CSM (struct smc_msg_bh_mbox), 0 if
+	// firmware has none.  Serialized by the smcmsg pool's cfg_mutex.
+	u32 smc_mbox;
+	u32 smc_doorbell_msi;		// value to write to the ARC MSI FIFO
+	u32 smc_admin_wptr;		// our copies of the FIFO write pointers
+	u32 smc_msg_wptr;
 };
 
 #define tt_dev_to_bh_dev(ttdev) \

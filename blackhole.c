@@ -16,6 +16,7 @@
 #include "pcie.h"
 #include "module.h"
 #include "msgqueue.h"
+#include "smcmsg.h"
 #include "tlb.h"
 #include "telemetry.h"
 
@@ -652,6 +653,107 @@ static void blackhole_arc_msg_trigger(struct tenstorrent_device *tt_dev)
 	noc_write32(bh, ARC_X, ARC_Y, ARC_MSI_FIFO, 0, 0);
 }
 
+// SMC messaging.  Blackhole has no host-facing doorbell register, so firmware
+// keeps a mailbox in CSM: two FIFOs of 64-bit doorbell words the host appends
+// to, after which it writes a non-zero value to the ARC MSI FIFO.  Firmware
+// publishes the mailbox in word 2 of the message queue info block; older
+// firmware leaves it zero.
+
+#define SMC_MBOX_FIELD(f) offsetof(struct smc_msg_bh_mbox, f)
+
+// Find and check the mailbox.  Returns its CSM address, or 0.
+static u32 bh_smc_locate_mbox(struct blackhole_device *bh)
+{
+	u32 qcb = noc_read32(bh, ARC_X, ARC_Y, ARC_MSG_QCB_PTR, 0);
+	u32 mbox, magic, version, admin_depth, msg_depth;
+
+	if (csm_read32(bh, qcb + 8, &mbox) != 0 || mbox == 0)
+		return 0;
+
+	if (!IS_ALIGNED(mbox, 8) || !is_range_within_csm(mbox, sizeof(struct smc_msg_bh_mbox)))
+		return 0;
+
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(magic), &magic);
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(version), &version);
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(admin_depth), &admin_depth);
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(msg_depth), &msg_depth);
+
+	if (magic != SMC_MSG_BH_MBOX_MAGIC || version != SMC_MSG_BH_MBOX_VERSION ||
+	    admin_depth != SMC_MSG_BH_ADMIN_DEPTH || msg_depth != SMC_MSG_BH_MSG_DEPTH) {
+		dev_warn(&bh->tt.pdev->dev, "Unsupported SMC mailbox at %#x: magic %#x, version %u\n",
+			 mbox, magic, version);
+		return 0;
+	}
+
+	return mbox;
+}
+
+// Attach to the running firmware's mailbox.  The FIFOs carry on from wherever
+// they are: a previous driver instance may have used them.
+static void bh_smc_attach(struct blackhole_device *bh)
+{
+	u32 mbox = bh_smc_locate_mbox(bh);
+
+	bh->smc_mbox = 0;
+	if (!mbox)
+		return;
+
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(doorbell_msi), &bh->smc_doorbell_msi);
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(admin_wptr), &bh->smc_admin_wptr);
+	csm_read32(bh, mbox + SMC_MBOX_FIELD(msg_wptr), &bh->smc_msg_wptr);
+
+	if (bh->smc_doorbell_msi == 0)	// 0 is the legacy queue's
+		return;
+
+	bh->smc_mbox = mbox;
+}
+
+static int blackhole_smcmsg_ring(struct tenstorrent_device *tt_dev, bool admin, u64 word)
+{
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
+	u32 depth = admin ? SMC_MSG_BH_ADMIN_DEPTH : SMC_MSG_BH_MSG_DEPTH;
+	u32 *wptr = admin ? &bh->smc_admin_wptr : &bh->smc_msg_wptr;
+	u32 wptr_addr, rptr, entry;
+
+	if (!bh->smc_mbox)
+		return -ENODEV;
+
+	wptr_addr = bh->smc_mbox + (admin ? SMC_MBOX_FIELD(admin_wptr) : SMC_MBOX_FIELD(msg_wptr));
+	rptr = noc_read32(bh, ARC_X, ARC_Y,
+			  bh->smc_mbox + (admin ? SMC_MBOX_FIELD(admin_rptr) : SMC_MBOX_FIELD(msg_rptr)), 0);
+
+	if (*wptr - rptr >= depth)
+		return -EAGAIN;
+
+	entry = bh->smc_mbox + (admin ? SMC_MBOX_FIELD(admin_fifo) : SMC_MBOX_FIELD(msg_fifo)) +
+		(*wptr % depth) * sizeof(u64);
+	noc_write32(bh, ARC_X, ARC_Y, entry, lower_32_bits(word), 0);
+	noc_write32(bh, ARC_X, ARC_Y, entry + 4, upper_32_bits(word), 0);
+	noc_write32(bh, ARC_X, ARC_Y, wptr_addr, ++*wptr, 0);
+
+	// Read back so the entry and wptr have landed before firmware looks.
+	noc_read32(bh, ARC_X, ARC_Y, wptr_addr, 0);
+
+	noc_write32(bh, ARC_X, ARC_Y, ARC_MSI_FIFO, bh->smc_doorbell_msi, 0);
+	return 0;
+}
+
+// Called serialized with the doorbell.  If firmware restarted with a mailbox
+// somewhere else, move to it.
+static int blackhole_smcmsg_fw_epoch(struct tenstorrent_device *tt_dev, u32 *epoch)
+{
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
+	u32 mbox = bh_smc_locate_mbox(bh);
+
+	if (mbox != bh->smc_mbox || !mbox) {
+		bh_smc_attach(bh);
+		if (!bh->smc_mbox)
+			return -ENODEV;
+	}
+
+	return csm_read32(bh, bh->smc_mbox + SMC_MBOX_FIELD(fw_epoch), epoch);
+}
+
 // The generic fwlog implementation invokes these shims for its control path.
 // ARC message construction and arc_msg_send_sync() are Blackhole-specific;
 // buffer management, parsing, output, and ownership handoff live in fwlog.c.
@@ -930,6 +1032,8 @@ static void blackhole_interrupt(struct tenstorrent_device *tt_dev)
 
 	if (READ_ONCE(bh->events_enabled))
 		mod_delayed_work(system_unbound_wq, &bh->events_work, 0);
+
+	smcmsg_interrupt(tt_dev);
 }
 
 static bool blackhole_reset(struct tenstorrent_device *tt_dev, u32 reset_flag)
@@ -1009,6 +1113,10 @@ static bool blackhole_init(struct tenstorrent_device *tt_dev)
 
 	INIT_DELAYED_WORK(&bh->events_work, blackhole_events_work);
 
+	// Best-effort, like the firmware log: without it, SMC_SUBMIT is -ENODEV.
+	if (smcmsg_init(tt_dev))
+		dev_warn(dev, "No memory for SMC messaging\n");
+
 	tt_dev->hwmon_attributes = bh_hwmon_attrs;
 	tt_dev->hwmon_labels = bh_hwmon_labels;
 	tt_dev->telemetry_sysfs = bh_sysfs_attributes;
@@ -1081,6 +1189,11 @@ static bool blackhole_init_hardware(struct tenstorrent_device *tt_dev)
 	if (bh->event_ring_addr)
 		blackhole_events_start(bh);
 
+	// The pool belonged to the firmware we last attached to, if any.
+	smcmsg_stop(tt_dev, false, -EIO);
+	bh_smc_attach(bh);
+	smcmsg_start(tt_dev);
+
 	return true;
 }
 
@@ -1092,6 +1205,10 @@ static void blackhole_cleanup_hardware(struct tenstorrent_device *tt_dev)
 	// IRQs are already disabled, so nothing re-queues the work until
 	// init_hardware restarts it.
 	blackhole_events_stop(bh);
+
+	// Let what's in flight finish (the scan polls without IRQs), then have
+	// firmware let go of the pool while it can still be told.
+	smcmsg_stop(tt_dev, true, -ENODEV);
 
 	// Suspend retains the DMA allocation and reuses it at resume. IRQs were
 	// disabled by the caller, so drain any batch that was queued before
@@ -1118,6 +1235,10 @@ static void blackhole_cleanup(struct tenstorrent_device *tt_dev)
 	// access) so the buffer is always released even on an unreachable
 	// device. Firmware was asked to stop in blackhole_cleanup_hardware.
 	fw_log_free(&tt_dev->fw_log);
+
+	// Bus mastering is off by now on remove, and on a failed probe firmware
+	// never had the pool.
+	smcmsg_free_dma(tt_dev);
 
 	// IRQs are disabled by now.  Remove skips cleanup_hardware on an
 	// unreachable device, so the work may still be queued: drain it before
@@ -1256,6 +1377,8 @@ struct tenstorrent_device_class blackhole_class = {
 	.csm_read32 = blackhole_csm_read32,
 	.csm_write32 = blackhole_csm_write32,
 	.arc_msg_locate_queue = blackhole_arc_msg_locate_queue,
+	.smcmsg_ring = blackhole_smcmsg_ring,
+	.smcmsg_fw_epoch = blackhole_smcmsg_fw_epoch,
 	.arc_msg_trigger = blackhole_arc_msg_trigger,
 	.set_power_state = blackhole_set_power_state,
 };

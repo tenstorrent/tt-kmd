@@ -120,9 +120,12 @@ struct tenstorrent_device {
 	bool arc_msg_inflight_abandoned; // discard the in-flight response when it arrives
 	u32 arc_msg_inflight_seq; // queue position of the in-flight request; valid while arc_msg_inflight
 	atomic_t arc_msg_skip_doorbell; // test hook (debugfs): doorbells to drop, see arc_msg_ring()
+
+	struct smcmsg_pool *smcmsg; // Asynchronous SMC messaging, or NULL; see smcmsg.h
 };
 
 struct tlb_descriptor;
+struct smcmsg_pool;
 
 struct tenstorrent_device_class {
 	const char *name;
@@ -169,6 +172,12 @@ struct tenstorrent_device_class {
 	int (*csm_write32)(struct tenstorrent_device *ttdev, u64 addr, u32 value);
 	int (*arc_msg_locate_queue)(struct tenstorrent_device *ttdev, u32 *queue_base, u32 *num_entries);
 	void (*arc_msg_trigger)(struct tenstorrent_device *ttdev);
+	// SMC messaging doorbell: append @word to the admin or message doorbell
+	// FIFO and notify firmware.  Returns 0, -EAGAIN if the FIFO is full, or
+	// -ENODEV if firmware has no mailbox.  Callers serialize.
+	int (*smcmsg_ring)(struct tenstorrent_device *ttdev, bool admin, u64 word);
+	// The running firmware's epoch, which changes when it restarts.
+	int (*smcmsg_fw_epoch)(struct tenstorrent_device *ttdev, u32 *epoch);
 	int (*set_power_state)(struct tenstorrent_device *ttdev, struct tenstorrent_power_state *power_state);
 	int (*read_telemetry_tag)(struct tenstorrent_device *ttdev, u64 address, u32 *value);
 	int (*populate_telemetry_cache)(struct tenstorrent_device *ttdev,

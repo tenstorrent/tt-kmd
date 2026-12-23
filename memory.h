@@ -18,6 +18,7 @@ struct tenstorrent_pin_pages;
 struct tenstorrent_map_peer_bar;
 struct tenstorrent_export_tlb_dmabuf;
 struct vm_area_struct;
+struct dmabuf;
 
 struct pinned_page_range {
 	struct list_head list;
@@ -57,6 +58,7 @@ long ioctl_export_tlb_dmabuf(struct chardev_private *priv,
 
 int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma);
 void tenstorrent_memory_cleanup(struct chardev_private *priv);
+struct dmabuf *tenstorrent_lookup_dmabuf(struct chardev_private *priv, u32 buf_index);
 void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev);
 void tenstorrent_forget_iatus(struct tenstorrent_device *tt_dev);
 void tenstorrent_remove_memory_cleanup(struct tenstorrent_device *tt_dev);

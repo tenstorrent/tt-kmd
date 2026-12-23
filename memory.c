@@ -550,6 +550,22 @@ static struct dmabuf *lookup_dmabuf_by_index(struct chardev_private *priv, u8 bu
 	return NULL;
 }
 
+// For other parts of the driver.  The buffer lives until the fd is released,
+// which can't happen while one of its ioctls is running.
+struct dmabuf *tenstorrent_lookup_dmabuf(struct chardev_private *priv, u32 buf_index)
+{
+	struct dmabuf *dmabuf = NULL;
+
+	if (buf_index > U8_MAX)
+		return NULL;
+
+	mutex_lock(&priv->mutex);
+	dmabuf = lookup_dmabuf_by_index(priv, buf_index);
+	mutex_unlock(&priv->mutex);
+
+	return dmabuf;
+}
+
 static u64 dmabuf_mapping_start(u8 buf_index) {
 	return MMAP_OFFSET_DMA_BUF + buf_index * MMAP_SIZE_DMA_BUF;
 }
@@ -1838,9 +1854,15 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	mutex_lock(&priv->mutex);
 
 	hash_for_each_safe(priv->dmabufs, i, tmp_dmabuf, dmabuf, hash_chain) {
-		dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr, dmabuf->phys);
 		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);
 		hash_del(&dmabuf->hash_chain);
+
+		// An SMC message in flight may still move data through it;
+		// smcmsg frees it once the device is done.
+		if (smcmsg_dmabuf_orphan(tt_dev, dmabuf))
+			continue;
+
+		dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr, dmabuf->phys);
 		kfree(dmabuf);
 	}
 

@@ -45,12 +45,14 @@ static int tt_cdev_mmap(struct file *, struct vm_area_struct *);
 static int tt_cdev_open(struct inode *, struct file *);
 static int tt_cdev_release(struct inode *, struct file *);
 static __poll_t tt_cdev_poll(struct file *, poll_table *);
+static ssize_t tt_cdev_read(struct file *, char __user *, size_t, loff_t *);
 
 static struct file_operations chardev_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = tt_cdev_ioctl,
 	.mmap = tt_cdev_mmap,
 	.poll = tt_cdev_poll,
+	.read = tt_cdev_read,
 	.open = tt_cdev_open,
 	.release = tt_cdev_release,
 };
@@ -270,6 +272,10 @@ static void bump_reset_gen(struct chardev_private *priv)
 	spin_unlock_irq(&tt_dev->event_lock);
 
 	arc_msg_reset_scrub(tt_dev);
+
+	// Firmware is about to go away along with everything it was handling.
+	// init_hardware sets the pool up again with the new firmware.
+	smcmsg_stop(tt_dev, false, -EIO);
 }
 
 // Reclaim TLB windows from fds this reset invalidated.
@@ -1325,6 +1331,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_noc_write(priv, (struct tenstorrent_noc_io __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_SMC_SUBMIT:
+			ret = smcmsg_ioctl_submit(priv, (struct tenstorrent_smc_submit __user *)arg);
+			break;
+
 		case TENSTORRENT_IOCTL_READ_EVENTS:
 			ret = ioctl_read_events(priv, (struct tenstorrent_read_events __user *)arg);
 			break;
@@ -1394,7 +1404,18 @@ static __poll_t tt_cdev_poll(struct file *file, poll_table *wait)
 	if (READ_ONCE(tt_dev->detached) || stale)
 		return EPOLLERR | EPOLLHUP;
 
-	return unread ? EPOLLIN | EPOLLPRI : 0;
+	// Device events are priority data; SMC message completions are read().
+	return (unread ? EPOLLIN | EPOLLPRI : 0) |
+	       (smcmsg_client_readable(priv) ? EPOLLIN | EPOLLRDNORM : 0);
+}
+
+// read() returns SMC message completions, struct tenstorrent_smc_completion
+// each, as many whole records as fit.
+static ssize_t tt_cdev_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+{
+	struct chardev_private *priv = file->private_data;
+
+	return smcmsg_read(priv, buf, count, file->f_flags & O_NONBLOCK);
 }
 
 static struct tenstorrent_device *inode_to_tt_dev(struct inode *inode)
@@ -1513,6 +1534,7 @@ static int tt_cdev_open(struct inode *inode, struct file *file)
 	INIT_LIST_HEAD(&private_data->peer_mappings);
 	INIT_LIST_HEAD(&private_data->vma_list);
 	INIT_LIST_HEAD(&private_data->arc_msg.queue_node);
+	smcmsg_client_init(&private_data->smc);
 	mutex_init(&private_data->vma_lock);
 	mutex_init(&private_data->tlb_mutex);
 
@@ -1612,6 +1634,9 @@ static int tt_cdev_release(struct inode *inode, struct file *file)
 	down_read(&tt_dev->reset_rwsem);
 
 	tt_cdev_release_noc_cleanup(priv);
+	// Before the DMA buffers go: it lets go of this fd's messages, and
+	// buffers they still use outlive the fd.
+	smcmsg_client_release(priv);
 	tenstorrent_memory_cleanup(priv);
 	tt_cdev_release_resource_locks(priv);
 	tt_cdev_release_tlbs(priv);

@@ -8,6 +8,9 @@
 #include <linux/workqueue.h>
 #include "device.h"
 
+#define BH_DMA_DATA_TLBS 8
+#define BH_DMA_TLBS (BH_DMA_DATA_TLBS + 1)
+
 struct blackhole_device {
 	struct tenstorrent_device tt;
 
@@ -16,6 +19,12 @@ struct blackhole_device {
 	u8 __iomem *kernel_tlb; // Topmost 2M window, reserved for kernel
 	u8 __iomem *noc2axi_cfg;
 	u8 __iomem *bar2_mapping;
+
+	// 2M windows for the HDMA engine: the data windows, then the one it
+	// fetches descriptors through. Allocated while dma_users is nonzero.
+	// Guarded by chardev_mutex.
+	unsigned int dma_tlbs[BH_DMA_TLBS];
+	unsigned int dma_users;	// fds with DMA enabled
 
 	u8 saved_mps;
 	bool mps_saved;

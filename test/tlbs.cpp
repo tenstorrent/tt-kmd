@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <iostream>
 #include <memory>
 #include <random>
 #include <vector>
@@ -520,6 +522,120 @@ void VerifyBadConfiRejectedBlackhole(const EnumeratedDevice &dev)
     }
 }
 
+// Returns 0 or the errno of a DMA_ENABLE. extra follows the struct in memory.
+int dma_enable(int fd, uint32_t argsz = 8, uint32_t flags = 0, uint32_t extra = 0)
+{
+    struct
+    {
+        tenstorrent_dma_enable enable;
+        uint32_t extra;
+    } arg{};
+    arg.enable.argsz = argsz;
+    arg.enable.flags = flags;
+    arg.extra = extra;
+
+    return ioctl(fd, TENSTORRENT_IOCTL_DMA_ENABLE, &arg) == 0 ? 0 : errno;
+}
+
+// Take 2M windows until there are none left or max have been taken. They stay
+// allocated until fd is closed.
+size_t take_2m_windows(int fd, size_t max = SIZE_MAX)
+{
+    size_t count = 0;
+
+    while (count < max) {
+        tenstorrent_allocate_tlb tlb{};
+        tlb.in.size = TWO_MEG;
+
+        if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_TLB, &tlb) != 0)
+            break;
+
+        ++count;
+    }
+
+    return count;
+}
+
+void expect_free_2m_windows(const EnumeratedDevice &dev, size_t expected)
+{
+    DevFd dev_fd(dev.path);
+
+    if (take_2m_windows(dev_fd.get()) != expected)
+        THROW_TEST_FAILURE("Unexpected number of free 2M windows");
+}
+
+void VerifyDmaEnableUnsupportedWormhole(const EnumeratedDevice &dev)
+{
+    DevFd dev_fd(dev.path);
+
+    if (dma_enable(dev_fd.get()) != EOPNOTSUPP)
+        THROW_TEST_FAILURE("DMA_ENABLE should be unsupported on Wormhole");
+}
+
+// DMA takes 9 of the 201 2M windows while any fd has it enabled.
+void VerifyDmaEnableBlackhole(const EnumeratedDevice &dev)
+{
+    {
+        DevFd first(dev.path);
+
+        if (dma_enable(first.get(), 7) != EINVAL)
+            THROW_TEST_FAILURE("DMA_ENABLE accepted a short argsz");
+        if (dma_enable(first.get(), 12, 0, 1) != E2BIG)
+            THROW_TEST_FAILURE("DMA_ENABLE accepted a larger struct with non-zero extra bytes");
+        if (dma_enable(first.get(), 8, 1) != EINVAL)
+            THROW_TEST_FAILURE("DMA_ENABLE accepted unknown flags");
+        expect_free_2m_windows(dev, 201);
+
+        int error = dma_enable(first.get());
+        if (error == EOPNOTSUPP) {
+            expect_free_2m_windows(dev, 201);
+            std::cout << "DMA is not supported here, skipping the rest of the DMA_ENABLE test.\n";
+            return;
+        }
+        if (error != 0)
+            THROW_TEST_FAILURE("DMA_ENABLE failed");
+        expect_free_2m_windows(dev, 192);
+
+        if (dma_enable(first.get()) != 0)
+            THROW_TEST_FAILURE("Second DMA_ENABLE on the same fd failed");
+        expect_free_2m_windows(dev, 192);
+
+        // The windows are not the fd's own to free.
+        for (uint32_t id = 0; id < 201; ++id) {
+            tenstorrent_free_tlb free_tlb{};
+            free_tlb.in.id = id;
+
+            if (ioctl(first.get(), TENSTORRENT_IOCTL_FREE_TLB, &free_tlb) == 0 || errno != EPERM)
+                THROW_TEST_FAILURE("FREE_TLB of a window the fd does not own should fail with EPERM");
+        }
+
+        {
+            DevFd second(dev.path);
+
+            // As from a program built against a newer, larger struct.
+            if (dma_enable(second.get(), 12) != 0)
+                THROW_TEST_FAILURE("DMA_ENABLE on a second fd failed");
+            expect_free_2m_windows(dev, 192);
+        }
+
+        expect_free_2m_windows(dev, 192);
+    }
+
+    expect_free_2m_windows(dev, 201);
+
+    // One window short: DMA_ENABLE fails and leaves the other 8 in the pool.
+    {
+        DevFd hog(dev.path);
+        DevFd dev_fd(dev.path);
+
+        if (take_2m_windows(hog.get(), 193) != 193)
+            THROW_TEST_FAILURE("Failed to allocate TLB");
+        if (dma_enable(dev_fd.get()) != ENOSPC)
+            THROW_TEST_FAILURE("DMA_ENABLE should fail with ENOSPC when short of windows");
+        expect_free_2m_windows(dev, 8);
+    }
+}
+
 void VerifyPartialUnmappingDisallowed(const EnumeratedDevice &dev)
 {
     DevFd dev_fd(dev.path);
@@ -616,6 +732,7 @@ void TestTlbs(const EnumeratedDevice &dev)
         VerifyTlbAccessWormhole(dev);
         VerifyManyWindowsWormhole(dev);
         VerifyBadConfRejectedWormhole(dev);
+        VerifyDmaEnableUnsupportedWormhole(dev);
         break;
     case Blackhole:
         VerifyTlbQuantitiesBlackhole(dev);
@@ -624,6 +741,7 @@ void TestTlbs(const EnumeratedDevice &dev)
         VerifyTlbAccessBlackhole(dev);
         VerifyManyWindowsBlackhole(dev);
         VerifyBadConfiRejectedBlackhole(dev);
+        VerifyDmaEnableBlackhole(dev);
         break;
     default:
         THROW_TEST_FAILURE("Unknown device type");

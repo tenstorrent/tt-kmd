@@ -1978,9 +1978,9 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	mutex_lock(&priv->mutex);
 
 	hash_for_each_safe(priv->dmabufs, i, tmp_dmabuf, dmabuf, hash_chain) {
+		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);
 		tenstorrent_dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr,
 					      dmabuf->phys, dmabuf->held_pages);
-		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);
 		hash_del(&dmabuf->hash_chain);
 		kfree(dmabuf);
 	}

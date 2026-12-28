@@ -1667,13 +1667,10 @@ static void tenstorrent_vma_open(struct vm_area_struct *vma)
 	if (!priv)
 		return;
 
-	new_mmap_vma = kzalloc(sizeof(*new_mmap_vma), GFP_KERNEL);
-	if (!new_mmap_vma) {
-		dev_err_ratelimited(&priv->device->pdev->dev, "Failed to allocate mmap_vma on fork()\n");
-		zap_special_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
-		vma->vm_private_data = NULL;
-		return;
-	}
+	// This must not fail: we cannot return an error, and an untracked mapping
+	// would escape tenstorrent_vma_zap().  Zapping it here is no substitute,
+	// because mremap, and fork since 6.9, fill in the page tables after this.
+	new_mmap_vma = kzalloc(sizeof(*new_mmap_vma), GFP_KERNEL | __GFP_NOFAIL);
 
 	new_mmap_vma->vma = vma;
 	new_mmap_vma->type = old_mmap_vma->type;

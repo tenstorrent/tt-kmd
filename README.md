@@ -12,7 +12,7 @@ The driver registers device files named `/dev/tenstorrent/%d`, one for each enum
 
 ## Supported kernels:
 
-Linux 5.4 or later. The driver is build-tested against mainline kernel versions from 5.4 through 7.4.
+Linux 5.4 or later. The driver is build-tested against mainline kernel versions from 5.4 through 7.4. On x86 kernels before 5.18, see the [additional requirements for host-memory isolation](#security-model).
 
 ### To install:
 
@@ -70,6 +70,11 @@ make akms-remove
 A Tenstorrent device is a fully programmable, DMA-capable PCIe accelerator. Opening `/dev/tenstorrent/N` grants complete control, including programming the NOC from the host or device cores. Device-node permissions control access; the driver cannot mediate subsequent device activity.
 
 **Device and host.** Without a translating IOMMU, any device user can read or overwrite arbitrary host memory. With translation, DMA is limited to memory mapped into the device's IOMMU domain. Keep the IOMMU enabled and translating to protect host memory. Disabling it (for example, with `intel_iommu=off`) or enabling passthrough (`iommu=pt`) leaves host memory unprotected from device users. The driver supports these configurations, but all device users must then be trusted with unrestricted host-memory access.
+
+**IOMMU invalidation on x86.** Before Linux 5.18, host-memory isolation requires both IOMMU translation and strict invalidation. With lazy invalidation, the device may briefly retain DMA access to memory after the driver releases it. Use the following kernel command-line options:
+
+* Intel: `intel_iommu=on,strict`
+* AMD: `amd_iommu=fullflush`
 
 **Users of one device.** All users share the device's cores, memory, and IOMMU domain. Any user can read or overwrite another's device memory and mapped host buffers, including those of privileged processes. Any user can also hang or reset the device. Mutually untrusting users must never use the same device concurrently.
 

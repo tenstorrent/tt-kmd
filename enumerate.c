@@ -468,7 +468,8 @@ static void tenstorrent_pci_remove(struct pci_dev *dev)
 	// Revoke what userspace and dma-buf importers already hold:
 	// - power_down_work is armed only with reset_rwsem held and detached
 	//   clear, so after this cancel it can never be armed again.
-	// - No BAR or TLB mapping can be created after the zap.
+	// - No mapping can be created after the zap.  It includes DMA buffer
+	//   mappings, which may hold no reference on the pages freed below.
 	// - Every TLB dma-buf export was created by an ioctl, so the revoke walk
 	//   sees them all and no more can appear.
 	cancel_delayed_work_sync(&tt_dev->power_down_work);

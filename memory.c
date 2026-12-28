@@ -651,7 +651,8 @@ long ioctl_free_dma_buf(struct chardev_private *priv,
 	// This is unsupported until I figure out how to block freeing as long
 	// as a mapping exists. Otherwise the dma buffer is freed when the
 	// struct file is destroyed, and that's safe because the mapping
-	// refcounts the file.
+	// refcounts the file.  The remove handler frees it sooner, and zaps the
+	// mappings first.
 	return -EINVAL;
 }
 
@@ -1576,10 +1577,15 @@ static void tenstorrent_vma_open(struct vm_area_struct *vma)
 	new_mmap_vma->type = old_mmap_vma->type;
 	new_mmap_vma->cache_mode = old_mmap_vma->cache_mode;
 
-	if (old_mmap_vma->type == TT_VMA_BAR) {
+	switch (old_mmap_vma->type) {
+	case TT_VMA_BAR:
 		new_mmap_vma->bar = old_mmap_vma->bar;
-	} else { // TT_VMA_TLB
+		break;
+	case TT_VMA_TLB:
 		new_mmap_vma->tlb = old_mmap_vma->tlb;
+		break;
+	case TT_VMA_DMA_BUF:
+		break;
 	}
 
 	mutex_lock(&priv->vma_lock);
@@ -1765,6 +1771,42 @@ unlock:
 	return ret;
 }
 
+static const struct vm_operations_struct dma_buf_vma_ops = {
+	.open = tenstorrent_vma_open,
+	.close = tenstorrent_vma_close,
+};
+
+static int map_dma_buf(struct chardev_private *priv, struct vm_area_struct *vma,
+		       struct dmabuf *dmabuf)
+{
+	struct tenstorrent_mmap_vma *mmap_vma;
+	int ret;
+
+	mmap_vma = kzalloc(sizeof(*mmap_vma), GFP_KERNEL);
+	if (!mmap_vma)
+		return -ENOMEM;
+
+	ret = dma_mmap_coherent(&priv->device->pdev->dev, vma, dmabuf->ptr,
+				dmabuf->phys, dmabuf->size);
+	if (ret) {
+		kfree(mmap_vma);
+		return ret;
+	}
+
+	// Track the mapping for tenstorrent_vma_zap().
+	mmap_vma->vma = vma;
+	mmap_vma->type = TT_VMA_DMA_BUF;
+
+	mutex_lock(&priv->vma_lock);
+	list_add(&mmap_vma->list, &priv->vma_list);
+	mutex_unlock(&priv->vma_lock);
+
+	vma->vm_ops = &dma_buf_vma_ops;
+	vma->vm_private_data = mmap_vma;
+
+	return 0;
+}
+
 int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma)
 {
 	struct pci_dev *pdev = priv->device->pdev;
@@ -1819,8 +1861,7 @@ int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma)
 	} else {
 		struct dmabuf *dmabuf = vma_dmabuf_target(priv, vma);
 		if (dmabuf != NULL)
-			return dma_mmap_coherent(&pdev->dev, vma, dmabuf->ptr,
-						 dmabuf->phys, dmabuf->size);
+			return map_dma_buf(priv, vma, dmabuf);
 		else
 			return -EINVAL;
 	}
@@ -1858,8 +1899,14 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	mutex_unlock(&priv->mutex);
 }
 
-// Zap all TLB and BAR mappings for this device, to prevent userspace from
-// accessing device memory after the device has been reset.
+// Zap all of this device's userspace mappings: BARs, TLB windows and DMA
+// buffers.  Called on reset, after which the mappings are of no use, and by the
+// remove handler, which must do it before it frees the DMA buffers: depending on
+// the kernel version and the IOMMU, dma_mmap_coherent() may map the pages without
+// taking references on them.
+//
+// Where it does take references, zap_vma_ptes() skips the mapping on kernels
+// before 7.1.  That is harmless: the pages stay allocated until it is unmapped.
 void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev)
 {
 	struct chardev_private *priv;

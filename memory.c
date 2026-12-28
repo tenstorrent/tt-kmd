@@ -605,9 +605,9 @@ long ioctl_allocate_dma_buf(struct chardev_private *priv,
 		goto out;
 	}
 
-	dma_buf_kernel_ptr = dma_alloc_coherent(&priv->device->pdev->dev,
-						in.requested_size,
-						&dma_handle, GFP_KERNEL);
+	dma_buf_kernel_ptr = tenstorrent_dma_alloc_coherent(&priv->device->pdev->dev,
+							    in.requested_size,
+							    &dma_handle, &dmabuf->held_pages);
 
 	if (dma_buf_kernel_ptr == NULL) {
 		kfree(dmabuf);
@@ -620,7 +620,8 @@ long ioctl_allocate_dma_buf(struct chardev_private *priv,
 		bool top_down = !(in.flags & TENSTORRENT_ALLOCATE_DMA_BUF_NOC_BOTTOM_UP);
 		ret = setup_noc_dma(priv, top_down, in.requested_size, dma_handle, &out.noc_address);
 		if (ret < 0) {
-			dma_free_coherent(&priv->device->pdev->dev, in.requested_size, dma_buf_kernel_ptr, dma_handle);
+			tenstorrent_dma_free_coherent(&priv->device->pdev->dev, in.requested_size,
+						      dma_buf_kernel_ptr, dma_handle, dmabuf->held_pages);
 			kfree(dmabuf);
 			goto out;
 		}
@@ -640,8 +641,8 @@ long ioctl_allocate_dma_buf(struct chardev_private *priv,
 
 	if (copy_to_user(&arg->out, &out, sizeof(out)) != 0) {
 		teardown_outbound_iatu(priv, iatu_region);
-		dma_free_coherent(&priv->device->pdev->dev, dmabuf->size,
-				  dmabuf->ptr, dmabuf->phys);
+		tenstorrent_dma_free_coherent(&priv->device->pdev->dev, dmabuf->size,
+					      dmabuf->ptr, dmabuf->phys, dmabuf->held_pages);
 
 		kfree(dmabuf);
 		ret = -EFAULT;
@@ -692,6 +693,74 @@ void tenstorrent_flush_iotlb(struct device *dev)
 
 	if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
 		iommu_flush_iotlb_all(domain);
+}
+
+// dma_alloc_coherent(), plus a reference on each page of the buffer.
+//
+// dma_free_coherent() unmaps and frees in one call, which leaves nowhere to
+// flush the IOTLB in between.  The extra references keep the pages allocated
+// across that call, so tenstorrent_dma_free_coherent() can flush before they
+// go back to the page allocator.  They are taken here, not at free time, so
+// that freeing cannot fail.
+//
+// This needs a buffer made of individually refcounted pages, which is what a
+// translated device gets when the DMA API remaps the buffer into vmalloc
+// space.  x86 before 5.18 (f5ff79fddf0e) instead allocates one high-order block,
+// and freeing that ignores references on its tail pages.  *held_pages is NULL
+// in that case, and also without translation, where there is no IOTLB.
+void *tenstorrent_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
+				     struct page ***held_pages)
+{
+	unsigned long page_count = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	struct page **pages = NULL;
+	unsigned long i;
+	void *cpu_addr;
+
+	*held_pages = NULL;
+
+	if (is_iommu_translated(dev)) {
+		pages = kvmalloc_array(page_count, sizeof(*pages), GFP_KERNEL);
+		if (!pages)
+			return NULL;
+	}
+
+	cpu_addr = dma_alloc_coherent(dev, size, dma_handle, GFP_KERNEL);
+	if (!cpu_addr || !pages || !is_vmalloc_addr(cpu_addr)) {
+		kvfree(pages);
+		return cpu_addr;
+	}
+
+	for (i = 0; i < page_count; i++) {
+		pages[i] = vmalloc_to_page(cpu_addr + i * PAGE_SIZE);
+		get_page(pages[i]);
+	}
+
+	*held_pages = pages;
+	return cpu_addr;
+}
+
+// Free a buffer from tenstorrent_dma_alloc_coherent().  The pages are released
+// only once the device can no longer reach them.
+//
+// Without held_pages (x86 before 5.18) the flush comes after the pages are
+// freed.  That shortens the exposure from the IOMMU's flush timeout to the gap
+// between the two calls, but does not close it.
+void tenstorrent_dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
+				   dma_addr_t dma_handle, struct page **held_pages)
+{
+	unsigned long page_count = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	unsigned long i;
+
+	dma_free_coherent(dev, size, cpu_addr, dma_handle);
+	tenstorrent_flush_iotlb(dev);
+
+	if (!held_pages)
+		return;
+
+	for (i = 0; i < page_count; i++)
+		put_page(held_pages[i]);
+
+	kvfree(held_pages);
 }
 
 static bool is_pin_pages_size_safe(u64 size)
@@ -1912,7 +1981,8 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	mutex_lock(&priv->mutex);
 
 	hash_for_each_safe(priv->dmabufs, i, tmp_dmabuf, dmabuf, hash_chain) {
-		dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr, dmabuf->phys);
+		tenstorrent_dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr,
+					      dmabuf->phys, dmabuf->held_pages);
 		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);
 		hash_del(&dmabuf->hash_chain);
 		kfree(dmabuf);

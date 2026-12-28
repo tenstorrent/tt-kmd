@@ -113,8 +113,8 @@ void fw_log_init(struct fw_log_state *log, struct device *dev, void *hw_ctx)
 	if (log->buffer_virt)
 		return;
 
-	log->buffer_virt = dma_alloc_coherent(log->dev, FW_LOG_BUFFER_SIZE,
-					      &log->buffer_dma, GFP_KERNEL);
+	log->buffer_virt = tenstorrent_dma_alloc_coherent(log->dev, FW_LOG_BUFFER_SIZE,
+							  &log->buffer_dma, &log->buffer_held_pages);
 	if (!log->buffer_virt)
 		dev_warn(log->dev, "FW log: buffer allocation failed\n");
 }
@@ -180,8 +180,10 @@ void fw_log_free(struct fw_log_state *log)
 		return;
 
 	fw_log_quiesce(log);
-	dma_free_coherent(log->dev, FW_LOG_BUFFER_SIZE, log->buffer_virt, log->buffer_dma);
+	tenstorrent_dma_free_coherent(log->dev, FW_LOG_BUFFER_SIZE, log->buffer_virt,
+				      log->buffer_dma, log->buffer_held_pages);
 	log->buffer_virt = NULL;
+	log->buffer_held_pages = NULL;
 }
 
 void fw_log_interrupt(struct fw_log_state *log)

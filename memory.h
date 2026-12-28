@@ -64,6 +64,10 @@ void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev);
 bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev);
 bool is_iommu_translated(struct device *dev);
 void tenstorrent_flush_iotlb(struct device *dev);
+void *tenstorrent_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
+				     struct page ***held_pages);
+void tenstorrent_dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
+				   dma_addr_t dma_handle, struct page **held_pages);
 
 #define TENSTORRENT_MAX_OUTBOUND_IATU_REGIONS 16
 struct tenstorrent_outbound_iatu_region {

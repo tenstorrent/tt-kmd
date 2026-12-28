@@ -66,6 +66,7 @@ struct dmabuf {
 	u64 size;	// always a multiple of PAGE_SIZE
 	u8 index;
 	int outbound_iatu_region;
+	struct page **held_pages;	// see tenstorrent_dma_alloc_coherent
 };
 
 // This is our device-private data assocated with each open character device fd.

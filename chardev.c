@@ -328,15 +328,15 @@ static int tenstorrent_post_reset(struct tenstorrent_device *tt_dev, bool poll)
 	if (!is_reset_marker_zero(pdev))
 		return poll ? -EAGAIN : -EIO;
 
-	// In the hotplug case, needs_hw_init is false and probe has already
-	// re-initialized the device. It waited for firmware itself, so if
+	// In the hotplug case, hw_access_restricted is false and probe has
+	// already re-initialized the device. It waited for firmware itself, so if
 	// firmware is not ready now, POST_RESET_POLL reports that probe gave up.
-	if (!tt_dev->needs_hw_init)
+	if (!tt_dev->hw_access_restricted)
 		return (poll && !tt_dev->fw_ready) ? -EIO : 0;
 
 	// This was an in-place reset, so re-initialize now, and clear
-	// needs_hw_init only if that succeeds so a failed POST_RESET can be
-	// retried.
+	// hw_access_restricted only if that succeeds so a failed POST_RESET can
+	// be retried.
 	if (!safe_pci_restore_state(pdev))
 		return -EIO;
 
@@ -363,7 +363,7 @@ static int tenstorrent_post_reset(struct tenstorrent_device *tt_dev, bool poll)
 	// telemetry if probe could not.
 	tt_telemetry_init(tt_dev);
 
-	tt_dev->needs_hw_init = false;
+	tt_dev->hw_access_restricted = false;
 	tenstorrent_reapply_power_state(tt_dev);
 	return 0;
 }
@@ -378,7 +378,7 @@ static int tenstorrent_post_reset_wait(struct chardev_private *priv)
 	int r;
 
 	// After a hotplug reset probe has already done the waiting.
-	if (!tt_dev->needs_hw_init)
+	if (!tt_dev->hw_access_restricted)
 		return tenstorrent_post_reset(tt_dev, false);
 
 	// A reset that has not reached the chip fails right away, as it always
@@ -395,8 +395,8 @@ static int tenstorrent_post_reset_wait(struct chardev_private *priv)
 			return tenstorrent_post_reset(tt_dev, false);
 
 		// Don't hold up other users of the device, or its removal, between
-		// checks; needs_hw_init keeps it restricted meanwhile. Reacquire so
-		// the caller's matching up_write in tt_cdev_ioctl stays balanced.
+		// checks; hw_access_restricted stays set meanwhile. Reacquire so the
+		// caller's matching up_write in tt_cdev_ioctl stays balanced.
 		up_write(&tt_dev->reset_rwsem);
 		schedule_timeout_killable(msecs_to_jiffies(100));
 		down_write(&tt_dev->reset_rwsem);
@@ -479,7 +479,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 		tenstorrent_reset_reclaim_tlbs(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = set_reset_marker(pdev);
-		priv->device->needs_hw_init = true;
+		priv->device->hw_access_restricted = true;
 		priv->device->fw_ready = false;
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_ASIC_RESET) {
 		bump_reset_gen(priv);
@@ -487,7 +487,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 		tenstorrent_reset_reclaim_tlbs(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = priv->device->dev_class->reset(priv->device, in.flags);
-		priv->device->needs_hw_init = true;
+		priv->device->hw_access_restricted = true;
 		priv->device->fw_ready = false;
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET) {
 		bump_reset_gen(priv);
@@ -495,7 +495,7 @@ static long ioctl_reset_device(struct chardev_private *priv,
 		tenstorrent_reset_reclaim_tlbs(tt_dev);
 		tenstorrent_forget_iatus(tt_dev);
 		ok = priv->device->dev_class->reset(priv->device, in.flags);
-		priv->device->needs_hw_init = true;
+		priv->device->hw_access_restricted = true;
 		priv->device->fw_ready = false;
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_POST_RESET ||
 		   in.flags == TENSTORRENT_RESET_DEVICE_POST_RESET_POLL) {
@@ -879,7 +879,7 @@ static int tenstorrent_update_power_state_locked(struct tenstorrent_device *tt_d
 	lockdep_assert_held(&tt_dev->reset_rwsem);
 	lockdep_assert_held(&tt_dev->chardev_mutex);
 
-	if (tt_dev->detached || tt_dev->needs_hw_init)
+	if (tt_dev->detached || tt_dev->hw_access_restricted)
 		return 0;
 
 	if (!tt_dev->fw_ready)
@@ -924,7 +924,7 @@ void tenstorrent_power_down_work_func(struct work_struct *work)
 
 	mutex_lock(&tt_dev->chardev_mutex);
 
-	if (!tt_dev->needs_hw_init && tt_dev->fw_ready) {
+	if (!tt_dev->hw_access_restricted && tt_dev->fw_ready) {
 		aggregate_power_state_locked(tt_dev, &power_state);
 		if (power_state_is_idle(&power_state))
 			tt_dev->dev_class->set_power_state(tt_dev, &power_state);
@@ -1216,8 +1216,9 @@ long tt_cdev_ioctl_check(struct chardev_private *priv, unsigned int cmd)
 	if (atomic_long_read(&tt_dev->reset_gen) != priv->open_reset_gen)
 		return -ENODEV;
 
-	// During reset window, only allow info queries and reset operations.
-	if (tt_dev->needs_hw_init) {
+	// While hardware access is restricted, only allow info queries and reset
+	// operations.
+	if (tt_dev->hw_access_restricted) {
 		bool allowed = (cmd == TENSTORRENT_IOCTL_GET_DEVICE_INFO ||
 				cmd == TENSTORRENT_IOCTL_GET_DRIVER_INFO ||
 				cmd == TENSTORRENT_IOCTL_RESET_DEVICE);
@@ -1370,7 +1371,7 @@ static int tt_cdev_mmap(struct file *file, struct vm_area_struct *vma)
 	// does: info queries and reset.  Deliberately no mappings, not even for
 	// the resetter's fd, so nothing reaches the chip from userspace until
 	// POST_RESET has re-initialized it.
-	if (tt_dev->needs_hw_init) {
+	if (tt_dev->hw_access_restricted) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -1559,13 +1560,13 @@ static int tt_cdev_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-// Perform the fd's registered NOC write, unless the device is gone or is
-// mid-reset.
+// Perform the fd's registered NOC write, unless the device is gone or
+// hardware access is restricted.
 static void tt_cdev_release_noc_cleanup(struct chardev_private *priv)
 {
 	struct tenstorrent_device *tt_dev = priv->device;
 
-	if (tt_dev->detached || tt_dev->needs_hw_init || !priv->noc_cleanup.enabled)
+	if (tt_dev->detached || tt_dev->hw_access_restricted || !priv->noc_cleanup.enabled)
 		return;
 
 	tt_dev->dev_class->noc_write32(tt_dev, priv->noc_cleanup.x, priv->noc_cleanup.y,

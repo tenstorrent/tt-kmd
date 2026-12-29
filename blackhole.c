@@ -427,7 +427,7 @@ static ssize_t bh_show_pcie_single_counter(struct device *dev, char *buf, u32 co
 		goto out;
 	}
 
-	if (tt_dev->needs_hw_init) {
+	if (tt_dev->hw_access_restricted) {
 		r = -ENODATA;
 		goto out;
 	}
@@ -834,9 +834,10 @@ static void blackhole_events_work(struct work_struct *work)
 		return;
 	}
 
-	// fw_ready rather than needs_hw_init: at probe the first drain can run
-	// before needs_hw_init is cleared.  Any reset clears events_fw_attached
-	// until the ring is found again; not all of them clear fw_ready.
+	// fw_ready rather than hw_access_restricted: at probe the first drain can
+	// run before hw_access_restricted is cleared. Any reset clears
+	// events_fw_attached until the ring is found again; not all of them clear
+	// fw_ready.
 	if (tt_dev->detached || !tt_dev->fw_ready || !tt_dev->events_fw_attached || !bh->event_ring_addr)
 		goto out;
 

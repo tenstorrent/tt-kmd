@@ -418,7 +418,7 @@ static ssize_t wh_show_pcie_single_counter(struct device *dev, char *buf, u32 co
 		goto out;
 	}
 
-	if (tt_dev->needs_hw_init) {
+	if (tt_dev->hw_access_restricted) {
 		r = -ENODATA;
 		goto out;
 	}

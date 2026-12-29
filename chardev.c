@@ -40,6 +40,22 @@ static dev_t tt_device_id;
 static struct class *tt_dev_class;
 static unsigned int tt_max_devices;
 
+// Whether the chip has been fenced and not yet reset. Readable without
+// opening the device, which an fd invalidated by the report can no longer do.
+static ssize_t fenced_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tenstorrent_device *tt_dev = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(tt_dev->fenced));
+}
+static DEVICE_ATTR_RO(fenced);
+
+static struct attribute *tt_dev_attrs[] = {
+	&dev_attr_fenced.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(tt_dev);
+
 static long tt_cdev_ioctl(struct file *, unsigned int, unsigned long);
 static int tt_cdev_mmap(struct file *, struct vm_area_struct *);
 static int tt_cdev_open(struct inode *, struct file *);
@@ -75,6 +91,7 @@ int init_char_driver(unsigned int max_devices)
 		tt_dev_class = NULL;
 		goto class_create_failed;
 	}
+	tt_dev_class->dev_groups = tt_dev_groups;
 
 	return 0;
 
@@ -364,6 +381,10 @@ static int tenstorrent_post_reset(struct tenstorrent_device *tt_dev, bool poll)
 	tt_telemetry_init(tt_dev);
 
 	tt_dev->hw_access_restricted = false;
+	if (tt_dev->fenced) {
+		WRITE_ONCE(tt_dev->fenced, false);
+		kobject_uevent(&tt_dev->dev.kobj, KOBJ_CHANGE);
+	}
 	tenstorrent_reapply_power_state(tt_dev);
 	return 0;
 }
@@ -434,7 +455,8 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	// pin-only importer cannot be revoked to make the reset safe. See the
 	// EXPORT_TLB_DMABUF rationale in ioctl.h. RESTORE_STATE and the POST_RESET
 	// flags are the re-init halves of a reset sequence, not destructive, so
-	// they are left alone.
+	// they are left alone. So is FENCE: the chip it reports is already
+	// hung, and the point is to stop every access the driver can.
 	switch (in.flags) {
 	case TENSTORRENT_RESET_DEVICE_RESET_PCIE_LINK:
 	case TENSTORRENT_RESET_DEVICE_CONFIG_WRITE:
@@ -481,6 +503,26 @@ static long ioctl_reset_device(struct chardev_private *priv,
 		ok = set_reset_marker(pdev);
 		priv->device->hw_access_restricted = true;
 		priv->device->fw_ready = false;
+	} else if (in.flags == TENSTORRENT_RESET_DEVICE_FENCE) {
+		// Cut everyone off as USER_RESET does, marker included: the chip
+		// is waiting for a reset, and POST_RESET must not let anyone back
+		// in before one has restarted it. A chip that is already fenced
+		// is left as it is, so a second report disturbs nobody.
+		ok = true;
+		if (!tt_dev->fenced) {
+			bump_reset_gen(priv);
+			tenstorrent_vma_zap(tt_dev);
+			tenstorrent_reset_reclaim_tlbs(tt_dev);
+			tenstorrent_forget_iatus(tt_dev);
+			ok = set_reset_marker(pdev);
+			tt_dev->hw_access_restricted = true;
+			tt_dev->fw_ready = false;
+			WRITE_ONCE(tt_dev->fenced, true);
+
+			dev_err(&pdev->dev, "Reported hung by %s (pid %d); only identification and reset are available\n",
+				current->comm, task_tgid_nr(current));
+			kobject_uevent(&tt_dev->dev.kobj, KOBJ_CHANGE);
+		}
 	} else if (in.flags == TENSTORRENT_RESET_DEVICE_ASIC_RESET) {
 		bump_reset_gen(priv);
 		tenstorrent_vma_zap(tt_dev);

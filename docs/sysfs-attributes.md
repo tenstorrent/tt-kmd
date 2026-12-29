@@ -30,6 +30,23 @@ special character for history expansion.
 
 ---
 
+## Fenced State
+
+`/sys/class/tenstorrent/tenstorrent!<N>/fenced` reads `1` if a process has
+reported the chip as hung (`TENSTORRENT_RESET_DEVICE_FENCE`) and it has not
+been reset since, and `0` otherwise. The driver does not detect a hang itself.
+
+While it reads `1`, every file descriptor that was open on the device is
+invalid, every mapping of it faults, and the device can be opened only to
+identify and reset it. The driver sends a `change` uevent for the device when
+the attribute becomes `1` and when a reset returns it to `0`.
+
+```bash
+cat '/sys/class/tenstorrent/tenstorrent!0/fenced'
+```
+
+---
+
 ## Telemetry Attributes
 
 Telemetry attributes expose data provided by the on-chip ARC firmware. These

@@ -154,9 +154,9 @@ struct tenstorrent_get_driver_info {
 	struct tenstorrent_get_driver_info_out out;
 };
 
-// After USER_RESET, ASIC_RESET and ASIC_DMC_RESET the device is restricted
-// until POST_RESET succeeds: only GET_DEVICE_INFO, GET_DRIVER_INFO and
-// RESET_DEVICE are accepted, and mmap fails with ENODEV on every fd.
+// After USER_RESET, ASIC_RESET, ASIC_DMC_RESET, and FENCE the device is
+// restricted until POST_RESET succeeds: only GET_DEVICE_INFO, GET_DRIVER_INFO,
+// and RESET_DEVICE are accepted, and mmap fails with ENODEV on every fd.
 
 // legacy tenstorrent_reset_device_in.flags
 #define TENSTORRENT_RESET_DEVICE_RESTORE_STATE 0
@@ -169,6 +169,17 @@ struct tenstorrent_get_driver_info {
 #define TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET 5
 #define TENSTORRENT_RESET_DEVICE_POST_RESET 6
 #define TENSTORRENT_RESET_DEVICE_POST_RESET_POLL 7
+#define TENSTORRENT_RESET_DEVICE_FENCE 8
+
+// FENCE reports that the chip is hung, so that no process touches it again
+// before it is reset. The driver does not detect a hang itself. As USER_RESET
+// does, FENCE removes all mappings of the device, permanently invalidates
+// every other fd open on it, and marks it for reset; the fd that issued it
+// stays valid. Unlike USER_RESET it is not refused with EBUSY while a TLB
+// window is exported as a dma-buf. It also logs the report, sets the device's
+// "fenced" sysfs attribute, and sends a change uevent; the attribute clears,
+// with another uevent, when POST_RESET succeeds after the reset. FENCE on a
+// device that is already fenced succeeds and changes nothing.
 
 // POST_RESET re-initializes the device after a reset and reports the outcome
 // in out.result. If the reset has not reached the chip yet, that is reported

@@ -27,6 +27,7 @@ extern uint reset_limit;
 extern unsigned char auto_reset_timeout;
 extern bool power_policy;
 extern uint idle_power_down_grace_ms;
+extern uint noc_cleanup_timeout_ms;
 extern bool fw_logging;
 extern uint fw_log_level;
 

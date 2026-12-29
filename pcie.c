@@ -42,15 +42,38 @@ static bool poll_pcie_link_up(struct pci_dev *pdev, u32 timeout_ms) {
 
 bool safe_pci_restore_state(struct pci_dev *pdev) {
 	u16 vendor_id;
+	bool was_frozen;
 
 	if (!pdev->state_saved)
 		return false;
+
+	// Workaround for failed PCI error recovery. Resetting the device drops its
+	// link. Where the upstream port reports that as an error (AER or DPC), the
+	// PCI core marks the device frozen and, as we have no pci_error_handlers,
+	// recovery fails and leaves it so. Since 7.4 (2e2f69fc8ae2) the core does not
+	// program MSI on a frozen device, so the restore below would leave the MSI
+	// address zero with MSI enabled. Taking part in recovery is the proper fix.
+	//
+	// Sample this before the test read, so that an error which freezes a working
+	// device after this point is left for the core to handle.
+	was_frozen = READ_ONCE(pdev->error_state) == pci_channel_io_frozen;
 
 	// Start with a test read. pci_restore_state calls pci_find_next_ext_capability which has
 	// a bounded loop that is still long enough to trigger a soft lockup warning if hardware
 	// is extremely misbehaving.
 	if (pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor_id) != PCIBIOS_SUCCESSFUL
 	    || vendor_id != PCI_VENDOR_ID_TENSTORRENT)
+		return false;
+
+	// The device has just answered, so if it was frozen before that, it isn't
+	// now.  Like pci_dev_set_io_state(), change only frozen, never perm_failure.
+	if (was_frozen)
+		cmpxchg(&pdev->error_state, pci_channel_io_frozen, pci_channel_io_normal);
+
+	// Still offline means there has been another error. MSI would not be restored,
+	// so fail. pci_restore_state consumes the saved state, so check before it, to
+	// let the caller try again.
+	if (pci_channel_offline(pdev))
 		return false;
 
 	pci_restore_state(pdev);

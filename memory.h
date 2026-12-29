@@ -26,6 +26,12 @@ struct pinned_page_range {
 	struct page **pages;	// vmalloc/vfree
 
 	struct sg_table dma_mapping;	// alloc_chained_sgt_for_pages / free_chained_sgt
+
+	// Without an IOMMU the pinning is one contiguous run mapped with dma_map_page
+	// instead of a scatterlist.  dma_size is 0 when dma_mapping is in use.
+	dma_addr_t dma_handle;
+	size_t dma_size;
+
 	u64 virtual_address;
 
 	int outbound_iatu_region;

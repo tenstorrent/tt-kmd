@@ -34,7 +34,7 @@ struct chardev_msg {
 };
 
 enum bar_mapping_type { BAR_MAPPING_UC, BAR_MAPPING_WC };
-enum tenstorrent_vma_type { TT_VMA_BAR, TT_VMA_TLB };
+enum tenstorrent_vma_type { TT_VMA_BAR, TT_VMA_TLB, TT_VMA_DMA_BUF };
 
 struct tenstorrent_mmap_vma {
 	struct list_head list;
@@ -66,6 +66,7 @@ struct dmabuf {
 	u64 size;	// always a multiple of PAGE_SIZE
 	u8 index;
 	int outbound_iatu_region;
+	struct page **held_pages;	// see tenstorrent_dma_alloc_coherent
 };
 
 // This is our device-private data assocated with each open character device fd.

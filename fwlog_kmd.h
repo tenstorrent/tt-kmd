@@ -19,6 +19,7 @@ struct fw_log_state {
 	void *hw_ctx;
 	void *buffer_virt;
 	dma_addr_t buffer_dma;
+	struct page **buffer_held_pages;	// see tenstorrent_dma_alloc_coherent
 	struct work_struct work;
 	struct fw_log_seq seq;
 	bool enabled;

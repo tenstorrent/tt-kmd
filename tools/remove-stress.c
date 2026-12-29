@@ -8,8 +8,9 @@
 // page pinning, DMA buffers, TLB dma-buf export, blocking waits, sysfs/hwmon,
 // procfs, debugfs and (optionally) device reset. Workers expect every call to
 // fail at any time; the driver is judged by the kernel log, which the tool
-// follows and scans for warnings, splats and IOMMU faults. Run it on a kernel
-// with lockdep and a memory debugger enabled.
+// follows and scans for warnings, splats and IOMMU faults, and by whether mapped
+// DMA buffers keep their contents. Run it on a kernel with lockdep and a memory
+// debugger enabled.
 //
 // Disclaimer: AI-written.
 //
@@ -27,7 +28,8 @@
 // config space wiped. The tool then removes and rescans the device to get it
 // back, but if that fails the device stays broken until the host is rebooted.
 //
-// Exit status: 0 if the kernel log stayed clean and no worker hung, else 1.
+// Exit status: 0 if the kernel log stayed clean, no worker hung and no mapped DMA
+// buffer changed, else 1.
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -47,6 +49,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -80,6 +83,7 @@ static const char *bdf;
 static bool is_blackhole;
 static atomic_bool stop;
 static atomic_ulong cycles; // completed unbind/bind cycles
+static atomic_ulong unbinds; // completed unbinds
 
 // --- Helpers ---
 
@@ -409,29 +413,200 @@ static void worker_pin(struct worker *w)
     munmap(buf, size);
 }
 
-// Driver-owned DMA buffers are allocated but never mapped: remove against a
-// mapped DMA buffer is a known problem that this tool does not exercise.
+#define DMA_BUF_PAGES 4
+#define NUM_STALE 16
+
+struct dma_buf_map {
+    void *addr;     // NULL if unused
+    bool split;     // the second page has been unmapped
+    uint32_t value; // what every page was filled with
+};
+
+static atomic_ulong changed_bufs; // mapped DMA buffers whose contents changed
+
+// Watch a mapped DMA buffer for a while. Nothing writes to it, so it must hold
+// its value until the driver zaps it. Anything else means the driver freed the
+// pages while they were still mapped, and they have been reused.
+//
+// Also runs in a forked child of this multithreaded process, so it must stick to
+// async-signal-safe calls.
+static bool dma_buf_intact(struct worker *w, const struct dma_buf_map *map, unsigned ms)
+{
+    volatile uint32_t *buf = map->addr;
+    size_t page_words = sysconf(_SC_PAGESIZE) / sizeof(*buf);
+    double end = now() + ms / 1000.0;
+    volatile bool skip[DMA_BUF_PAGES] = { false };
+    volatile size_t i = 0;
+
+    skip[1] = map->split;
+
+    // Zapped. Keep checking the other pages: a split mapping is two VMAs, and
+    // the driver has to zap both.
+    if (sigsetjmp(bus_jmp, 1) != 0)
+        skip[i] = true;
+
+    bus_armed = true;
+    do {
+        bool any = false;
+
+        for (i = 0; i < DMA_BUF_PAGES; i++) {
+            if (skip[i])
+                continue;
+
+            any = true;
+            if (buf[i * page_words] != map->value) {
+                bus_armed = false;
+                return false;
+            }
+        }
+
+        if (!any)
+            break;
+        atomic_fetch_add(&w->beat, 1);
+    } while (now() < end && !stop);
+    bus_armed = false;
+
+    return true;
+}
+
+// False if the mapping was zapped before it could be filled.
+static bool dma_buf_fill(const struct dma_buf_map *map)
+{
+    volatile uint32_t *buf = map->addr;
+    size_t page_words = sysconf(_SC_PAGESIZE) / sizeof(*buf);
+    size_t i;
+
+    if (sigsetjmp(bus_jmp, 1) != 0)
+        return false;
+
+    bus_armed = true;
+    for (i = 0; i < DMA_BUF_PAGES; i++)
+        buf[i * page_words] = map->value;
+    bus_armed = false;
+
+    return true;
+}
+
+// Map driver-owned DMA buffers and keep using them across remove. The driver
+// tracks each mapping in order to zap it, so also change the mappings in the
+// ways it has to follow: split, moved, and copied by fork.
+//
+// Mappings that have been through a remove are kept for a while and checked again
+// each time a new buffer is filled. If remove freed their pages without zapping
+// them, a new buffer is what is most likely to reuse those pages.
 static void worker_dma_buf(struct worker *w)
 {
+    struct dma_buf_map stale[NUM_STALE] = { 0 };
+    size_t page_size = sysconf(_SC_PAGESIZE);
+    size_t size = DMA_BUF_PAGES * page_size;
+    unsigned next_stale = 0;
+    int i;
+
     while (!stop) {
         struct tenstorrent_allocate_dma_buf buf = { 0 };
+        struct dma_buf_map map = { 0 };
+        unsigned long unbinds_before;
+        unsigned ms = rnd(20);
+        pid_t child = -1;
+        void *dest;
+        int status;
         int fd = worker_open(w, O_APPEND);
 
         atomic_fetch_add(&w->beat, 1);
         if (fd < 0)
             continue;
 
-        buf.in.requested_size = sysconf(_SC_PAGESIZE);
+        buf.in.requested_size = size;
         buf.in.buf_index = rnd(4);
         buf.in.flags = rnd(2) ? TENSTORRENT_ALLOCATE_DMA_BUF_NOC_DMA : 0;
 
-        if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &buf) == 0) {
-            atomic_fetch_add(&w->ok, 1);
-            msleep(rnd(20));
+        if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &buf) != 0)
+            goto out_close;
+
+        // mmap fails on a removed device, so any unbind counted after this is
+        // one that the mapping went through.
+        unbinds_before = atomic_load(&unbinds);
+        map.addr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.out.mapping_offset);
+        if (map.addr == MAP_FAILED)
+            goto out_close;
+
+        map.value = 1 + rnd(UINT32_MAX);
+        if (!dma_buf_fill(&map))
+            goto out_unmap;
+
+        for (i = 0; i < NUM_STALE; i++) {
+            if (stale[i].addr && !dma_buf_intact(w, &stale[i], 0)) {
+                atomic_fetch_add(&changed_bufs, 1);
+                munmap(stale[i].addr, size);
+                stale[i].addr = NULL;
+            }
         }
 
-        close(fd);
+        switch (rnd(3)) {
+        case 0:
+            map.split = munmap((char *)map.addr + page_size, page_size) == 0;
+            break;
+        case 1:
+            // Without a new address to go to, mremap would leave it in place.
+            dest = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (dest == MAP_FAILED)
+                break;
+            if (mremap(map.addr, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, dest) != MAP_FAILED)
+                map.addr = dest;
+            else
+                munmap(dest, size);
+            break;
+        }
+
+        // The child also gets a copy of every other worker's mappings and fds.
+        if (rnd(4) == 0) {
+            child = fork();
+            if (child == 0)
+                _exit(dma_buf_intact(w, &map, ms) ? 0 : 1);
+        }
+
+        // Sometimes close the fd first so the mapping outlives it.
+        if (rnd(2)) {
+            close(fd);
+            fd = -1;
+        }
+
+        if (!dma_buf_intact(w, &map, ms))
+            atomic_fetch_add(&changed_bufs, 1);
+
+        if (child > 0) {
+            pid_t waited;
+
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+
+            if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                atomic_fetch_add(&changed_bufs, 1);
+        }
+
+        atomic_fetch_add(&w->ok, 1);
+
+        // Only keep mappings of a removed device: on a live one they would
+        // hold off O_EXCL opens.
+        if (atomic_load(&unbinds) != unbinds_before) {
+            if (stale[next_stale].addr)
+                munmap(stale[next_stale].addr, size);
+            stale[next_stale] = map;
+            next_stale = (next_stale + 1) % NUM_STALE;
+            goto out_close;
+        }
+
+out_unmap:
+        munmap(map.addr, size);
+out_close:
+        if (fd >= 0)
+            close(fd);
     }
+
+    for (i = 0; i < NUM_STALE; i++)
+        if (stale[i].addr)
+            munmap(stale[i].addr, size);
 }
 
 // Export a TLB window as a dma-buf and hold the dma-buf fd past the close of
@@ -944,6 +1119,8 @@ int main(int argc, char *argv[])
             failed = true;
             break;
         }
+        if (ret == 0)
+            atomic_fetch_add(&unbinds, 1);
 
         msleep(rnd(10));
 
@@ -1012,5 +1189,7 @@ int main(int argc, char *argv[])
 
     printf("kernel log: %lu suspicious record%s\n", kmsg_hits, kmsg_hits == 1 ? "" : "s");
 
-    return (failed || hangs || kmsg_hits) ? 1 : 0;
+    printf("mapped DMA buffers changed: %lu\n", atomic_load(&changed_bufs));
+
+    return (failed || hangs || kmsg_hits || changed_bufs) ? 1 : 0;
 }

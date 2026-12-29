@@ -43,6 +43,12 @@
 #define vma_is_hugetlb(vma) is_vm_hugetlb_page(vma)
 #endif
 
+// In 5.10:
+// aae4c8e27bd7 renamed iommu_flush_tlb_all() to iommu_flush_iotlb_all()
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#define iommu_flush_iotlb_all(domain) iommu_flush_tlb_all(domain)
+#endif
+
 // Compatibility for kernels < 5.8 (mmap_sem vs mmap_lock)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
 #define mmap_read_lock(mm)       down_read(&(mm)->mmap_sem)
@@ -438,6 +444,10 @@ static void unpin_pinned_page_range(struct chardev_private *priv,
 	dma_unmap_sgtable(&priv->device->pdev->dev, &pinning->dma_mapping, dir, 0);
 	free_chained_sgt(&pinning->dma_mapping);
 
+	// The pin may be the last reference to these pages.  Make sure the device
+	// can no longer reach them before it is dropped.
+	tenstorrent_flush_iotlb(&priv->device->pdev->dev);
+
 	unpin_user_pages_dirty_lock(pinning->pages, pinning->page_count, !pinning->read_only);
 	vfree(pinning->pages);
 
@@ -595,9 +605,9 @@ long ioctl_allocate_dma_buf(struct chardev_private *priv,
 		goto out;
 	}
 
-	dma_buf_kernel_ptr = dma_alloc_coherent(&priv->device->pdev->dev,
-						in.requested_size,
-						&dma_handle, GFP_KERNEL);
+	dma_buf_kernel_ptr = tenstorrent_dma_alloc_coherent(&priv->device->pdev->dev,
+							    in.requested_size,
+							    &dma_handle, &dmabuf->held_pages);
 
 	if (dma_buf_kernel_ptr == NULL) {
 		kfree(dmabuf);
@@ -610,7 +620,8 @@ long ioctl_allocate_dma_buf(struct chardev_private *priv,
 		bool top_down = !(in.flags & TENSTORRENT_ALLOCATE_DMA_BUF_NOC_BOTTOM_UP);
 		ret = setup_noc_dma(priv, top_down, in.requested_size, dma_handle, &out.noc_address);
 		if (ret < 0) {
-			dma_free_coherent(&priv->device->pdev->dev, in.requested_size, dma_buf_kernel_ptr, dma_handle);
+			tenstorrent_dma_free_coherent(&priv->device->pdev->dev, in.requested_size,
+						      dma_buf_kernel_ptr, dma_handle, dmabuf->held_pages);
 			kfree(dmabuf);
 			goto out;
 		}
@@ -630,8 +641,8 @@ long ioctl_allocate_dma_buf(struct chardev_private *priv,
 
 	if (copy_to_user(&arg->out, &out, sizeof(out)) != 0) {
 		teardown_outbound_iatu(priv, iatu_region);
-		dma_free_coherent(&priv->device->pdev->dev, dmabuf->size,
-				  dmabuf->ptr, dmabuf->phys);
+		tenstorrent_dma_free_coherent(&priv->device->pdev->dev, dmabuf->size,
+					      dmabuf->ptr, dmabuf->phys, dmabuf->held_pages);
 
 		kfree(dmabuf);
 		ret = -EFAULT;
@@ -651,7 +662,8 @@ long ioctl_free_dma_buf(struct chardev_private *priv,
 	// This is unsupported until I figure out how to block freeing as long
 	// as a mapping exists. Otherwise the dma buffer is freed when the
 	// struct file is destroyed, and that's safe because the mapping
-	// refcounts the file.
+	// refcounts the file.  The remove handler frees it sooner, and zaps the
+	// mappings first.
 	return -EINVAL;
 }
 
@@ -660,6 +672,95 @@ bool is_iommu_translated(struct device *dev)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	return domain && domain->type != IOMMU_DOMAIN_IDENTITY;
+}
+
+// Invalidate the IOMMU's cached translations for the device, synchronously.
+//
+// After an unmap the DMA API may defer this (lazy mode, the default; IOMMU
+// group type DMA-FQ).  The page-table entry is gone, but a translation the
+// device used recently stays cached until a timer flushes it, about 10 ms
+// later, and until then device DMA still reaches the page.  Device DMA is
+// under the control of whoever has the device open, so memory must not go back
+// to the page allocator while a cached translation can reach it.  Call this
+// after the unmap and before the free.
+//
+// The flush covers the whole domain.  It is redundant in strict mode, where
+// the unmap has already invalidated.  It does nothing where the IOMMU driver
+// has no flush_iotlb_all (Intel before 5.11).
+void tenstorrent_flush_iotlb(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+	if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
+		iommu_flush_iotlb_all(domain);
+}
+
+// dma_alloc_coherent(), plus a reference on each page of the buffer.
+//
+// dma_free_coherent() unmaps and frees in one call, which leaves nowhere to
+// flush the IOTLB in between.  The extra references keep the pages allocated
+// across that call, so tenstorrent_dma_free_coherent() can flush before they
+// go back to the page allocator.  They are taken here, not at free time, so
+// that freeing cannot fail.
+//
+// This needs a buffer made of individually refcounted pages, which is what a
+// translated device gets when the DMA API remaps the buffer into vmalloc
+// space.  x86 before 5.18 (f5ff79fddf0e) instead allocates one high-order block,
+// and freeing that ignores references on its tail pages.  *held_pages is NULL
+// in that case, and also without translation, where there is no IOTLB.
+void *tenstorrent_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
+				     struct page ***held_pages)
+{
+	unsigned long page_count = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	struct page **pages = NULL;
+	unsigned long i;
+	void *cpu_addr;
+
+	*held_pages = NULL;
+
+	if (is_iommu_translated(dev)) {
+		pages = kvmalloc_array(page_count, sizeof(*pages), GFP_KERNEL);
+		if (!pages)
+			return NULL;
+	}
+
+	cpu_addr = dma_alloc_coherent(dev, size, dma_handle, GFP_KERNEL);
+	if (!cpu_addr || !pages || !is_vmalloc_addr(cpu_addr)) {
+		kvfree(pages);
+		return cpu_addr;
+	}
+
+	for (i = 0; i < page_count; i++) {
+		pages[i] = vmalloc_to_page(cpu_addr + i * PAGE_SIZE);
+		get_page(pages[i]);
+	}
+
+	*held_pages = pages;
+	return cpu_addr;
+}
+
+// Free a buffer from tenstorrent_dma_alloc_coherent().  The pages are released
+// only once the device can no longer reach them.
+//
+// Without held_pages (x86 before 5.18) the flush comes after the pages are
+// freed.  That shortens the exposure from the IOMMU's flush timeout to the gap
+// between the two calls, but does not close it.
+void tenstorrent_dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
+				   dma_addr_t dma_handle, struct page **held_pages)
+{
+	unsigned long page_count = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	unsigned long i;
+
+	dma_free_coherent(dev, size, cpu_addr, dma_handle);
+	tenstorrent_flush_iotlb(dev);
+
+	if (!held_pages)
+		return;
+
+	for (i = 0; i < page_count; i++)
+		put_page(held_pages[i]);
+
+	kvfree(held_pages);
 }
 
 static bool is_pin_pages_size_safe(u64 size)
@@ -902,6 +1003,8 @@ err_teardown_iatu:
 	teardown_outbound_iatu(priv, iatu_region);
 err_dma_unmap:
 	dma_unmap_sgtable(&priv->device->pdev->dev, &dma_mapping, dir, 0);
+	// The pages were mapped, if briefly: as in unpin_pinned_page_range.
+	tenstorrent_flush_iotlb(&priv->device->pdev->dev);
 err_free_sgt:
 	free_chained_sgt(&dma_mapping);
 err_unpin_pages:
@@ -1564,22 +1667,24 @@ static void tenstorrent_vma_open(struct vm_area_struct *vma)
 	if (!priv)
 		return;
 
-	new_mmap_vma = kzalloc(sizeof(*new_mmap_vma), GFP_KERNEL);
-	if (!new_mmap_vma) {
-		dev_err_ratelimited(&priv->device->pdev->dev, "Failed to allocate mmap_vma on fork()\n");
-		zap_special_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
-		vma->vm_private_data = NULL;
-		return;
-	}
+	// This must not fail: we cannot return an error, and an untracked mapping
+	// would escape tenstorrent_vma_zap().  Zapping it here is no substitute,
+	// because mremap, and fork since 6.9, fill in the page tables after this.
+	new_mmap_vma = kzalloc(sizeof(*new_mmap_vma), GFP_KERNEL | __GFP_NOFAIL);
 
 	new_mmap_vma->vma = vma;
 	new_mmap_vma->type = old_mmap_vma->type;
 	new_mmap_vma->cache_mode = old_mmap_vma->cache_mode;
 
-	if (old_mmap_vma->type == TT_VMA_BAR) {
+	switch (old_mmap_vma->type) {
+	case TT_VMA_BAR:
 		new_mmap_vma->bar = old_mmap_vma->bar;
-	} else { // TT_VMA_TLB
+		break;
+	case TT_VMA_TLB:
 		new_mmap_vma->tlb = old_mmap_vma->tlb;
+		break;
+	case TT_VMA_DMA_BUF:
+		break;
 	}
 
 	mutex_lock(&priv->vma_lock);
@@ -1765,6 +1870,42 @@ unlock:
 	return ret;
 }
 
+static const struct vm_operations_struct dma_buf_vma_ops = {
+	.open = tenstorrent_vma_open,
+	.close = tenstorrent_vma_close,
+};
+
+static int map_dma_buf(struct chardev_private *priv, struct vm_area_struct *vma,
+		       struct dmabuf *dmabuf)
+{
+	struct tenstorrent_mmap_vma *mmap_vma;
+	int ret;
+
+	mmap_vma = kzalloc(sizeof(*mmap_vma), GFP_KERNEL);
+	if (!mmap_vma)
+		return -ENOMEM;
+
+	ret = dma_mmap_coherent(&priv->device->pdev->dev, vma, dmabuf->ptr,
+				dmabuf->phys, dmabuf->size);
+	if (ret) {
+		kfree(mmap_vma);
+		return ret;
+	}
+
+	// Track the mapping for tenstorrent_vma_zap().
+	mmap_vma->vma = vma;
+	mmap_vma->type = TT_VMA_DMA_BUF;
+
+	mutex_lock(&priv->vma_lock);
+	list_add(&mmap_vma->list, &priv->vma_list);
+	mutex_unlock(&priv->vma_lock);
+
+	vma->vm_ops = &dma_buf_vma_ops;
+	vma->vm_private_data = mmap_vma;
+
+	return 0;
+}
+
 int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma)
 {
 	struct pci_dev *pdev = priv->device->pdev;
@@ -1819,8 +1960,7 @@ int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma)
 	} else {
 		struct dmabuf *dmabuf = vma_dmabuf_target(priv, vma);
 		if (dmabuf != NULL)
-			return dma_mmap_coherent(&pdev->dev, vma, dmabuf->ptr,
-						 dmabuf->phys, dmabuf->size);
+			return map_dma_buf(priv, vma, dmabuf);
 		else
 			return -EINVAL;
 	}
@@ -1838,8 +1978,9 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	mutex_lock(&priv->mutex);
 
 	hash_for_each_safe(priv->dmabufs, i, tmp_dmabuf, dmabuf, hash_chain) {
-		dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr, dmabuf->phys);
 		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);
+		tenstorrent_dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr,
+					      dmabuf->phys, dmabuf->held_pages);
 		hash_del(&dmabuf->hash_chain);
 		kfree(dmabuf);
 	}
@@ -1858,8 +1999,14 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	mutex_unlock(&priv->mutex);
 }
 
-// Zap all TLB and BAR mappings for this device, to prevent userspace from
-// accessing device memory after the device has been reset.
+// Zap all of this device's userspace mappings: BARs, TLB windows and DMA
+// buffers.  Called on reset, after which the mappings are of no use, and by the
+// remove handler, which must do it before it frees the DMA buffers: depending on
+// the kernel version and the IOMMU, dma_mmap_coherent() may map the pages without
+// taking references on them.
+//
+// Where it does take references, zap_vma_ptes() skips the mapping on kernels
+// before 7.1.  That is harmless: the pages stay allocated until it is unmapped.
 void tenstorrent_vma_zap(struct tenstorrent_device *tt_dev)
 {
 	struct chardev_private *priv;

@@ -282,6 +282,7 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 	struct tenstorrent_device *tt_dev = NULL;
 	u32 ordinal;
 	int galaxy_ord;
+	int fw_status;
 	int err;
 	const struct tenstorrent_device_class *device_class;
 
@@ -343,6 +344,8 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 	mutex_init(&tt_dev->arc_msg_mutex);
 	INIT_LIST_HEAD(&tt_dev->arc_msg_queue);
 	INIT_LIST_HEAD(&tt_dev->dmabuf_exports);
+	INIT_LIST_HEAD(&tt_dev->kept_pinnings);
+	INIT_HLIST_HEAD(&tt_dev->kept_dmabufs);
 	INIT_DELAYED_WORK(&tt_dev->power_down_work, tenstorrent_power_down_work_func);
 	// Before init_hardware, which may start delivering device event records.
 	init_waitqueue_head(&tt_dev->event_waitqueue);
@@ -378,7 +381,6 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 	}
 #endif
 
-	pci_set_master(dev);
 	pci_enable_pcie_error_reporting(dev);
 
 	// HACK: Suppress hotplug for Galaxy systems.
@@ -396,12 +398,24 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 		goto fail_init_device;
 	}
 
-	// A hung chip stays registered, with needs_hw_init still set, so it can
-	// be identified and reset.
-	if (tt_dev_wait_fw_ready(tt_dev) == -EIO)
-		dev_err(&dev->dev, "Device is unresponsive; only identification and reset are available\n");
-	else
-		tt_dev->needs_hw_init = !device_class->init_hardware(tt_dev);
+	fw_status = tt_dev_wait_fw_ready(tt_dev);
+
+	// A chip that may go on reading memory an earlier binding of the driver has
+	// freed gets no access to host memory. Like a hung chip, it stays registered,
+	// with needs_hw_init still set, so it can be identified and reset. Clearing
+	// fw_ready keeps init_hardware() from giving firmware a host buffer.
+	if (device_class->dma_stop_leftover && !device_class->dma_stop_leftover(tt_dev)) {
+		pci_clear_master(dev);
+		tt_dev->fw_ready = false;
+		dev_err(&dev->dev, "Can't rule out old DMA; only identification and reset are available\n");
+	} else {
+		pci_set_master(dev);
+
+		if (fw_status == -EIO)
+			dev_err(&dev->dev, "Device is unresponsive; only identification and reset are available\n");
+		else
+			tt_dev->needs_hw_init = !device_class->init_hardware(tt_dev);
+	}
 
 	pci_save_state(dev);
 
@@ -476,6 +490,11 @@ static void tenstorrent_pci_remove(struct pci_dev *dev)
 	tenstorrent_vma_zap(tt_dev);
 	tenstorrent_revoke_tlb_dmabufs(tt_dev);
 
+	// Stop the driver's own DMA and end its requests, while its windows and
+	// the memory it reads are still there.
+	if (tt_dev->dev_class->dma_quiesce)
+		tt_dev->dev_class->dma_quiesce(tt_dev, reachable);
+
 	// Quiesce the hardware.  Interrupts go first, as in suspend: a
 	// device-class interrupt handler may schedule work, which
 	// cleanup_hardware() and cleanup_device() drain.  free_irq() waits for
@@ -499,6 +518,7 @@ static void tenstorrent_pci_remove(struct pci_dev *dev)
 	// clear, and an absent device cannot do DMA.
 	if (!reachable)
 		tenstorrent_forget_iatus(tt_dev);
+	tenstorrent_release_dma_memory(tt_dev);
 	tenstorrent_remove_memory_cleanup(tt_dev);
 
 	WRITE_ONCE(tt_dev->detached, true);
@@ -552,6 +572,13 @@ static int tenstorrent_suspend(struct device *dev) {
 
 	cancel_delayed_work_sync(&tt_dev->power_down_work);
 	tenstorrent_revoke_tlb_dmabufs(tt_dev);
+
+	// The first DMA_TRANSFER after resume sets DMA up again.
+	if (tt_dev->dev_class->dma_quiesce) {
+		down_write(&tt_dev->reset_rwsem);
+		tt_dev->dev_class->dma_quiesce(tt_dev, !tt_dev->needs_hw_init);
+		up_write(&tt_dev->reset_rwsem);
+	}
 
 	// Device-class cleanup may need to drain work scheduled by its IRQ
 	// handler before firmware is suspended. free_irq() prevents a late MSI

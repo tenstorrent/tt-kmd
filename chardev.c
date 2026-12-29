@@ -370,6 +370,15 @@ static int tenstorrent_post_reset(struct tenstorrent_device *tt_dev, bool poll)
 		dev_warn(&pdev->dev, "Firmware not ready; re-initializing without it\n");
 	}
 
+	// Probe leaves bus mastering off, also in the saved state, if old DMA
+	// may still be running. The marker doesn't prove that a reset has stopped it.
+	if (tt_dev->dev_class->dma_stop_leftover && !tt_dev->dev_class->dma_stop_leftover(tt_dev)) {
+		tt_dev->fw_ready = false;
+		return -EIO;
+	}
+	pci_set_master(pdev);
+	pci_save_state(pdev);
+
 	tt_dev->dev_class->restore_reset_state(tt_dev);
 	if (!tt_dev->dev_class->init_hardware(tt_dev))
 		return -EIO;
@@ -458,6 +467,13 @@ static long ioctl_reset_device(struct chardev_private *priv,
 	case TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET:
 		if (tenstorrent_has_tlb_dmabuf_exports(tt_dev))
 			return -EBUSY;
+		fallthrough;
+	case TENSTORRENT_RESET_DEVICE_RESTORE_STATE:
+		// Stop the driver's DMA before the chip, its link or its windows
+		// go. RESTORE_STATE can follow a reset that the driver didn't
+		// see, so DMA has to be set up again after it too.
+		if (tt_dev->dev_class->dma_quiesce)
+			tt_dev->dev_class->dma_quiesce(tt_dev, !tt_dev->needs_hw_init);
 		break;
 	default:
 		break;
@@ -800,27 +816,36 @@ static long ioctl_noc_write(struct chardev_private *priv, struct tenstorrent_noc
 	return tt_dev->dev_class->noc_write(tt_dev, data.x, data.y, data.addr, &data.value, data.width, data.noc);
 }
 
+// Copy in an argument struct that starts with its size, argsz. The caller may
+// know a longer version of the struct than the driver does, as long as it
+// leaves what the driver doesn't know at 0.
+static long copy_argsz_struct(void *dst, size_t ksize, const void __user *arg)
+{
+	u32 argsz;
+
+	if (get_user(argsz, (const u32 __user *)arg) != 0)
+		return -EFAULT;
+
+	if (argsz < ksize)
+		return -EINVAL;
+
+	// Bounds how much user memory the zero check has to read.
+	if (argsz > PAGE_SIZE)
+		return -E2BIG;
+
+	return copy_struct_from_user(dst, ksize, arg, argsz);
+}
+
 static long ioctl_dma_enable(struct chardev_private *priv, struct tenstorrent_dma_enable __user *arg)
 {
 	struct tenstorrent_device *tt_dev = priv->device;
 	struct tenstorrent_dma_enable data;
-	u32 argsz;
 	long ret;
 
 	if (!tt_dev->dev_class->dma_enable)
 		return -EOPNOTSUPP;
 
-	if (get_user(argsz, &arg->argsz) != 0)
-		return -EFAULT;
-
-	if (argsz < sizeof(data))
-		return -EINVAL;
-
-	// Bounds how much user memory the zero check below has to read.
-	if (argsz > PAGE_SIZE)
-		return -E2BIG;
-
-	ret = copy_struct_from_user(&data, sizeof(data), arg, argsz);
+	ret = copy_argsz_struct(&data, sizeof(data), arg);
 	if (ret)
 		return ret;
 
@@ -833,6 +858,41 @@ static long ioctl_dma_enable(struct chardev_private *priv, struct tenstorrent_dm
 		priv->dma_enabled = (ret == 0);
 	}
 	mutex_unlock(&tt_dev->chardev_mutex);
+
+	return ret;
+}
+
+static long ioctl_dma_transfer(struct chardev_private *priv, struct tenstorrent_dma_transfer __user *arg)
+{
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct tenstorrent_dma_transfer data;
+	u32 error_index = TENSTORRENT_DMA_NO_DESC;
+	long ret;
+
+	if (!tt_dev->dev_class->dma_transfer)
+		return -EOPNOTSUPP;
+
+	ret = copy_argsz_struct(&data, sizeof(data), arg);
+	if (ret)
+		return ret;
+
+	// dma_enabled is set for good once DMA_ENABLE has returned; only a reset,
+	// which reset_rwsem keeps out, clears it.
+	if (data.flags != 0 || data.reserved != 0)
+		ret = -EINVAL;
+	else if (data.direction == TENSTORRENT_DMA_DEVICE_TO_HOST)
+		ret = -EOPNOTSUPP;
+	else if (data.direction != TENSTORRENT_DMA_HOST_TO_DEVICE)
+		ret = -EINVAL;
+	else if (!READ_ONCE(priv->dma_enabled))
+		ret = -EPERM;
+	else
+		ret = tt_dev->dev_class->dma_transfer(priv, &data, &error_index);
+
+	// Tell the caller whether a descriptor is at fault, so that an index it
+	// left in the struct can't be taken for one.
+	if (ret == -EINVAL && put_user(error_index, &arg->error_index) != 0)
+		return -EFAULT;
 
 	return ret;
 }
@@ -1383,6 +1443,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 		case TENSTORRENT_IOCTL_DMA_ENABLE:
 			ret = ioctl_dma_enable(priv, (struct tenstorrent_dma_enable __user *)arg);
+			break;
+
+		case TENSTORRENT_IOCTL_DMA_TRANSFER:
+			ret = ioctl_dma_transfer(priv, (struct tenstorrent_dma_transfer __user *)arg);
 			break;
 
 		default:

@@ -5,6 +5,7 @@
 #define TENSTORRENT_CHARDEV_PRIVATE_H_INCLUDED
 
 #include <linux/types.h>
+#include <linux/atomic.h>
 #include <linux/mutex.h>
 #include <linux/hashtable.h>
 #include <linux/sched.h>
@@ -101,6 +102,7 @@ struct chardev_private {
 	struct tenstorrent_power_state power_state; // Power state for this fd; guarded by device chardev_mutex
 
 	bool dma_enabled; // This fd holds a dma_enable; guarded by device chardev_mutex
+	atomic_t dma_inflight; // DMA requests that may be reading this fd's memory; raised under mutex
 
 	struct chardev_msg arc_msg; // Per-fd ARC message; guarded by device arc_msg_mutex
 

@@ -33,6 +33,7 @@
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
 #define TENSTORRENT_IOCTL_READ_EVENTS		_IO(TENSTORRENT_IOCTL_MAGIC, 20)
 #define TENSTORRENT_IOCTL_DMA_ENABLE		_IO(TENSTORRENT_IOCTL_MAGIC, 25)
+#define TENSTORRENT_IOCTL_DMA_TRANSFER		_IO(TENSTORRENT_IOCTL_MAGIC, 26)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -224,6 +225,8 @@ struct tenstorrent_pin_pages_out_extended {
 };
 
 // unpinning subset of a pinned buffer is not supported
+// Fails with -EBUSY while the fd has a DMA_TRANSFER queued or running, whichever of its pinnings the
+// transfer uses, or if the DMA engine didn't stop after one.
 struct tenstorrent_unpin_pages_in {
 	__u64 virtual_address;	// original VA used to pin, not current VA if remapped
 	__u64 size;
@@ -710,6 +713,112 @@ struct tenstorrent_read_events {
 struct tenstorrent_dma_enable {
 	__u32 argsz;
 	__u32 flags;
+};
+
+#define TENSTORRENT_DMA_MAX_DESCS 1024
+#define TENSTORRENT_DMA_MAX_BYTES (1ULL << 32)	// In all descriptors of a request together
+#define TENSTORRENT_DMA_NO_DESC 0xFFFFFFFFu	// error_index: no descriptor is at fault
+
+// tenstorrent_dma_transfer.direction
+#define TENSTORRENT_DMA_HOST_TO_DEVICE 1
+#define TENSTORRENT_DMA_DEVICE_TO_HOST 2	// Not implemented
+
+/**
+ * struct tenstorrent_dma_desc - One contiguous copy between host and device
+ *
+ * @host_addr: Host address as the device sees it: the physical_address that
+ *             PIN_PAGES or ALLOCATE_DMA_BUF returned on this fd, plus an offset.
+ *             The whole copy must lie inside one such range.
+ * @noc_addr: Address at the NOC endpoint. No alignment is needed, and the copy may
+ *            cross TLB window boundaries.
+ * @size: Bytes to copy, not 0.
+ * @x: NOC X coordinate, at most 63.
+ * @y: NOC Y coordinate, at most 63.
+ * @noc: NOC to use, 0 or 1.
+ * @reserved: Must be 0.
+ */
+struct tenstorrent_dma_desc {
+	__u64 host_addr;
+	__u64 noc_addr;
+	__u32 size;
+	__u16 x;
+	__u16 y;
+	__u8 noc;
+	__u8 reserved[7];
+};
+
+/**
+ * TENSTORRENT_IOCTL_DMA_TRANSFER - Copy between host and device memory by DMA
+ *
+ * Only host-to-device copies are implemented so far. Needs DMA_ENABLE on the same
+ * fd first. Requests from every fd on a device share one queue, and the engine
+ * runs them one at a time, first come, first served.
+ *
+ * Blocks until the engine is done. Returns 0 once it has read all host memory of
+ * the request and issued every write to the NOC. That doesn't mean the writes have
+ * landed. They use relaxed ordering: there is no landing order between the
+ * descriptors of a request, nor between requests, even if one is submitted after
+ * the other has returned. As with writes through a TLB window, nothing reports
+ * that a write has landed: a caller that has to know reads back what it wrote
+ * until it matches, which tells nothing where the old contents were the same.
+ *
+ * -EIO and -ETIMEDOUT mean that any part of the request may have been transferred:
+ * - -EIO: the engine aborted the request, or a reset or removal of the device cut
+ *   it short.
+ * - -ETIMEDOUT: the engine took too long.
+ *
+ * With any other error, nothing has been transferred:
+ * - -EINVAL: @argsz is too small, @flags or @reserved is not 0, @direction or
+ *   @count is out of range, or a descriptor is invalid, which includes host memory
+ *   outside the fd's own pinned pages and DMA buffers. Unless @argsz is too
+ *   small, @error_index is then set: to the index of an invalid descriptor, or to
+ *   TENSTORRENT_DMA_NO_DESC if no descriptor is at fault.
+ * - -E2BIG: the descriptors add up to more than TENSTORRENT_DMA_MAX_BYTES, or
+ *   @argsz is rejected as for DMA_ENABLE.
+ * - -EFAULT: the request or its descriptors can't be read, or @error_index can't
+ *   be written.
+ * - -ENOMEM: no memory for the request.
+ * - -EPERM: DMA is not enabled on this fd.
+ * - -EOPNOTSUPP: @direction is not implemented, or as for DMA_ENABLE. Firmware can
+ *   change in a reset.
+ * - -ENXIO: the engine can't be used. If it doesn't stop after an error, that is so
+ *   until a chip reset, also for the requests already queued. The DMA windows stay
+ *   reserved until then, even if every fd is closed.
+ * - -ENODEV: the device was reset or removed before the request started.
+ *
+ * Only a fatal signal ends the wait early. What the engine is copying at that
+ * moment is still waited for, which takes a few seconds at most.
+ *
+ * UNPIN_PAGES fails with -EBUSY while a DMA_TRANSFER on the same fd is queued or
+ * running, or if the engine didn't stop after one. Closing the fd in that last
+ * case leaves its pinned pages and DMA buffers allocated until a chip reset or
+ * until the driver unbinds.
+ *
+ * Host addresses are checked but NOC addresses are not, as with TLB windows.
+ *
+ * An asynchronous way to submit the same request would name it by a ticket the
+ * driver returns, or by the user_data of an io_uring entry. Errors found when
+ * submitting, with @error_index, would still be reported there. The result would
+ * be one 32-bit status with the values above, 0 or a negative errno, in a
+ * completion record or in the res of the io_uring completion.
+ *
+ * @argsz: The caller's sizeof(struct tenstorrent_dma_transfer), as for DMA_ENABLE.
+ * @flags: Reserved for future use, must be 0.
+ * @direction: TENSTORRENT_DMA_HOST_TO_DEVICE. TENSTORRENT_DMA_DEVICE_TO_HOST fails
+ *             with -EOPNOTSUPP.
+ * @count: Number of descriptors, 1 to TENSTORRENT_DMA_MAX_DESCS.
+ * @descs: User pointer to an array of @count struct tenstorrent_dma_desc.
+ * @error_index: Out only. Written only with -EINVAL, see above.
+ * @reserved: Must be 0.
+ */
+struct tenstorrent_dma_transfer {
+	__u32 argsz;
+	__u32 flags;
+	__u32 direction;
+	__u32 count;
+	__u64 descs;
+	__u32 error_index;
+	__u32 reserved;
 };
 
 #endif

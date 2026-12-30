@@ -45,7 +45,16 @@ struct tenstorrent_device {
 	// points from outside the driver fail with -ENODEV or skip their hardware
 	// access.
 	bool detached;
-	bool needs_hw_init;
+	// Hardware access is limited to identification and reset. Set at probe,
+	// and left set if the chip is hung; set again by USER_RESET, ASIC_RESET
+	// and ASIC_DMC_RESET; cleared once probe or POST_RESET has initialized
+	// the hardware. While set, ioctls other than GET_DEVICE_INFO,
+	// GET_DRIVER_INFO and RESET_DEVICE fail with -ENODEV, as does mmap,
+	// telemetry reads return -ENODATA, and the driver skips its power votes,
+	// telemetry setup and close-time NOC write. The suspend and resume paths
+	// ignore this flag. Once probe has returned, the flag is only changed
+	// with reset_rwsem held for write.
+	bool hw_access_restricted;
 	bool fw_ready; // Firmware answered the last check_fw_ready; cleared by reset
 	atomic_long_t reset_gen; // Generation counter, incremented on reset
 	struct rw_semaphore reset_rwsem;
@@ -137,7 +146,8 @@ struct tenstorrent_device_class {
 	// Attribute groups created with the device and removed with it.  The group
 	// exists from device_add until device_del, which is after the remove
 	// handler has detached, so show functions must take reset_rwsem shared and
-	// check the detached and needs_hw_init flags before touching hardware.
+	// check the detached and hw_access_restricted flags before touching
+	// hardware.
 	const struct attribute_group **dev_groups;
 	bool (*reset)(struct tenstorrent_device *ttdev, u32 reset_flag);
 	bool (*init_device)(struct tenstorrent_device *ttdev);

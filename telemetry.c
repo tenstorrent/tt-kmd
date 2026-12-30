@@ -207,7 +207,7 @@ int tt_telemetry_read32(struct tenstorrent_device *tt_dev, u16 tag_id, u32 *valu
 		goto out;
 	}
 
-	if (tt_dev->needs_hw_init) {
+	if (tt_dev->hw_access_restricted) {
 		r = -ENODATA;
 		goto out;
 	}

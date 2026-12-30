@@ -326,7 +326,7 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 	}
 
 	tt_dev->detached = false;
-	tt_dev->needs_hw_init = true;
+	tt_dev->hw_access_restricted = true;
 	tt_dev->dev_class = device_class;
 	tt_dev->pdev = pci_dev_get(dev);
 	tt_dev->ordinal = ordinal;
@@ -396,22 +396,22 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 		goto fail_init_device;
 	}
 
-	// A hung chip stays registered, with needs_hw_init still set, so it can
-	// be identified and reset.
+	// A hung chip stays registered, with hw_access_restricted still set, so
+	// it can be identified and reset.
 	if (tt_dev_wait_fw_ready(tt_dev) == -EIO)
 		dev_err(&dev->dev, "Device is unresponsive; only identification and reset are available\n");
 	else
-		tt_dev->needs_hw_init = !device_class->init_hardware(tt_dev);
+		tt_dev->hw_access_restricted = !device_class->init_hardware(tt_dev);
 
 	pci_save_state(dev);
 
 	// The saved MPS is read from the chip's PCIe controller over the NOC.
-	if (!tt_dev->needs_hw_init)
+	if (!tt_dev->hw_access_restricted)
 		device_class->save_reset_state(tt_dev);
 
 	tenstorrent_register_device(tt_dev);
 
-	if (!tt_dev->needs_hw_init)
+	if (!tt_dev->hw_access_restricted)
 		tt_telemetry_init(tt_dev);
 
 	debugfs_create_file("mappings", 0444, tt_dev->debugfs_root, tt_dev, &mappings_fops);
@@ -458,12 +458,13 @@ static void tenstorrent_pci_remove(struct pci_dev *dev)
 	down_write(&tt_dev->reset_rwsem);
 
 	// Decide, once, whether the hardware can still be reached.  A device
-	// that is mid-reset (needs_hw_init) has not been reinitialized, and where
-	// reset is seen as a hotplug event that is why we are here.  A device
-	// that has dropped off the bus reads back all-ones.  The second check is
-	// only a snapshot, but it is the best available for a surprise removal.
+	// with hw_access_restricted set is mid-reset or hung and has not been
+	// initialized, and where reset is seen as a hotplug event that is why we
+	// are here. A device that has dropped off the bus reads back all-ones.
+	// The second check is only a snapshot, but it is the best available for a
+	// surprise removal.
 	pci_read_config_word(dev, PCI_VENDOR_ID, &vendor_id);
-	reachable = !tt_dev->needs_hw_init && vendor_id != U16_MAX;
+	reachable = !tt_dev->hw_access_restricted && vendor_id != U16_MAX;
 
 	// Revoke what userspace and dma-buf importers already hold:
 	// - power_down_work is armed only with reset_rwsem held and detached

@@ -1366,6 +1366,15 @@ static int tt_cdev_mmap(struct file *file, struct vm_area_struct *vma)
 		goto out;
 	}
 
+	// A device that is mid-reset or hung offers only what the ioctl path
+	// does: info queries and reset.  Deliberately no mappings, not even for
+	// the resetter's fd, so nothing reaches the chip from userspace until
+	// POST_RESET has re-initialized it.
+	if (tt_dev->needs_hw_init) {
+		ret = -ENODEV;
+		goto out;
+	}
+
 	ret = tenstorrent_mmap(priv, vma);
 
 out:

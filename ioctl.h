@@ -154,6 +154,10 @@ struct tenstorrent_get_driver_info {
 	struct tenstorrent_get_driver_info_out out;
 };
 
+// After USER_RESET, ASIC_RESET and ASIC_DMC_RESET the device is restricted
+// until POST_RESET succeeds: only GET_DEVICE_INFO, GET_DRIVER_INFO and
+// RESET_DEVICE are accepted, and mmap fails with ENODEV on every fd.
+
 // legacy tenstorrent_reset_device_in.flags
 #define TENSTORRENT_RESET_DEVICE_RESTORE_STATE 0
 #define TENSTORRENT_RESET_DEVICE_RESET_PCIE_LINK 1

@@ -30,6 +30,7 @@ void TestSmcMsg(const EnumeratedDevice &dev);
 void TestNocIo(const EnumeratedDevice &dev);
 void TestEvents(const EnumeratedDevice &dev);
 void TestEventsReset(const EnumeratedDevice &dev);
+void TestMapRestricted(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
@@ -97,11 +98,14 @@ int main(int argc, char *argv[])
 
     // Last, because a reset can bring a device back under another number,
     // leaving the paths in devs stale.
+    // Each reset test enumerates afresh for the same reason.
     if (allow_reset) {
+        for (const auto &d : EnumerateDevices())
+            TestMapRestricted(d);
         for (const auto &d : EnumerateDevices())
             TestEventsReset(d);
     } else {
-        std::cout << "Skipping event reset test: run with --reset to allow a device reset\n";
+        std::cout << "Skipping reset tests: run with --reset to allow a device reset\n";
     }
 
     return 0;

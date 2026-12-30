@@ -31,6 +31,7 @@ void TestNocIo(const EnumeratedDevice &dev);
 void TestEvents(const EnumeratedDevice &dev);
 void TestEventsReset(const EnumeratedDevice &dev);
 void TestMapRestricted(const EnumeratedDevice &dev);
+void TestFence(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
@@ -102,6 +103,8 @@ int main(int argc, char *argv[])
     if (allow_reset) {
         for (const auto &d : EnumerateDevices())
             TestMapRestricted(d);
+        for (const auto &d : EnumerateDevices())
+            TestFence(d);
         for (const auto &d : EnumerateDevices())
             TestEventsReset(d);
     } else {

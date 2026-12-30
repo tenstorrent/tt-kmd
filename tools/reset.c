@@ -28,6 +28,7 @@
 // To Run:
 //  ./reset [--asic | --dmc] [--exclusive] [--timeout <s>] (--all | <device_id>...)
 //  ./reset --galaxy [--exclusive] [--timeout <s>]
+//  ./reset --fence (--all | <device_id>...)
 //
 //  --asic       ASIC reset, triggered by the driver (the default)
 //  --dmc        ASIC and DMC reset, triggered by the driver
@@ -35,6 +36,8 @@
 //  --all        Reset every device
 //  --exclusive  Fail rather than reset a device that is open elsewhere
 //  --timeout    Give up waiting this many seconds after the reset (default 180)
+//  --fence      Report the devices as hung instead of resetting them. The
+//               driver cuts every process off from them until they are reset.
 //
 
 #include <stdio.h>
@@ -63,6 +66,7 @@
 #define TENSTORRENT_RESET_DEVICE_USER_RESET 3
 #define TENSTORRENT_RESET_DEVICE_ASIC_RESET 4
 #define TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET 5
+#define TENSTORRENT_RESET_DEVICE_FENCE 8
 #define TENSTORRENT_RESET_DEVICE_POST_RESET_POLL 7
 
 struct tenstorrent_get_device_info {
@@ -396,7 +400,8 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s [--asic | --dmc] [--exclusive] [--timeout <s>] (--all | <device_id>...)\n"
-            "       %s --galaxy [--exclusive] [--timeout <s>]\n", prog, prog);
+            "       %s --galaxy [--exclusive] [--timeout <s>]\n"
+            "       %s --fence (--all | <device_id>...)\n", prog, prog, prog);
     exit(1);
 }
 
@@ -405,6 +410,7 @@ int main(int argc, char *argv[])
     struct dev devs[MAX_DEVICES] = {0};
     int ids[MAX_DEVICES];
     int galaxy = 0;
+    int fence = 0;
     int all = 0;
     int exclusive = 0;
     int num_devs = 0;
@@ -420,6 +426,8 @@ int main(int argc, char *argv[])
             reset_name = "ASIC_DMC_RESET";
         } else if (strcmp(argv[i], "--galaxy") == 0) {
             galaxy = 1;
+        } else if (strcmp(argv[i], "--fence") == 0) {
+            fence = 1;
         } else if (strcmp(argv[i], "--all") == 0) {
             all = 1;
         } else if (strcmp(argv[i], "--exclusive") == 0) {
@@ -442,6 +450,9 @@ int main(int argc, char *argv[])
             ids[num_devs++] = (int)id;
         }
     }
+
+    if (fence && galaxy)
+        usage(argv[0]);
 
     if (galaxy) {
         // Check now: finding out when ipmitool runs would leave every device
@@ -485,6 +496,18 @@ int main(int argc, char *argv[])
         err = get_bdf(d->fd, d->bdf);
         if (err)
             FATAL("Could not get the PCI address of device %d: %s", d->id, strerror(err));
+    }
+
+    // A fenced device is cut off from every process and waits to be reset.
+    if (fence) {
+        for (i = 0; i < num_devs; i++) {
+            if (!reset_step(&devs[i], TENSTORRENT_RESET_DEVICE_FENCE, "FENCE"))
+                failures++;
+            close(devs[i].fd);
+        }
+
+        printf("%d of %d devices fenced\n", num_devs - failures, num_devs);
+        return failures ? 1 : 0;
     }
 
     printf("resetting %d device%s with RESET_PCIE_LINK, then %s\n", num_devs, num_devs == 1 ? "" : "s", reset_name);

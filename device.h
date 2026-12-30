@@ -46,15 +46,19 @@ struct tenstorrent_device {
 	// access.
 	bool detached;
 	// Hardware access is limited to identification and reset. Set at probe,
-	// and left set if the chip is hung; set again by USER_RESET, ASIC_RESET
-	// and ASIC_DMC_RESET; cleared once probe or POST_RESET has initialized
-	// the hardware. While set, ioctls other than GET_DEVICE_INFO,
+	// and left set if the chip is hung; set again by USER_RESET, ASIC_RESET,
+	// ASIC_DMC_RESET, and FENCE; cleared once probe or POST_RESET has
+	// initialized the hardware. While set, ioctls other than GET_DEVICE_INFO,
 	// GET_DRIVER_INFO and RESET_DEVICE fail with -ENODEV, as does mmap,
 	// telemetry reads return -ENODATA, and the driver skips its power votes,
 	// telemetry setup and close-time NOC write. The suspend and resume paths
 	// ignore this flag. Once probe has returned, the flag is only changed
 	// with reset_rwsem held for write.
 	bool hw_access_restricted;
+	// Userspace reported the chip hung (RESET_DEVICE_FENCE) and it has not
+	// been reset since. Set along with hw_access_restricted and cleared when
+	// POST_RESET clears that, both with reset_rwsem held for write.
+	bool fenced;
 	bool fw_ready; // Firmware answered the last check_fw_ready; cleared by reset
 	atomic_long_t reset_gen; // Generation counter, incremented on reset
 	struct rw_semaphore reset_rwsem;

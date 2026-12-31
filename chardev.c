@@ -272,6 +272,19 @@ static void bump_reset_gen(struct chardev_private *priv)
 	arc_msg_reset_scrub(tt_dev);
 }
 
+static void release_dma_locked(struct chardev_private *priv)
+{
+	struct tenstorrent_device *tt_dev = priv->device;
+
+	lockdep_assert_held(&tt_dev->chardev_mutex);
+
+	if (!priv->dma_enabled)
+		return;
+
+	priv->dma_enabled = false;
+	tt_dev->dev_class->dma_disable(tt_dev);
+}
+
 // Reclaim TLB windows from fds this reset invalidated.
 // An invalidated fd can only free its windows at close(), which a wedged
 // process may never reach, leaking windows until the pool is exhausted.
@@ -295,6 +308,8 @@ static void tenstorrent_reset_reclaim_tlbs(struct tenstorrent_device *tt_dev)
 			clear_bit(bitpos, priv->tlbs);
 		}
 		mutex_unlock(&priv->tlb_mutex);
+
+		release_dma_locked(priv);
 	}
 	mutex_unlock(&tt_dev->chardev_mutex);
 }
@@ -783,6 +798,43 @@ static long ioctl_noc_write(struct chardev_private *priv, struct tenstorrent_noc
 
 	// Only the low data.width bytes of data.value are written.
 	return tt_dev->dev_class->noc_write(tt_dev, data.x, data.y, data.addr, &data.value, data.width, data.noc);
+}
+
+static long ioctl_dma_enable(struct chardev_private *priv, struct tenstorrent_dma_enable __user *arg)
+{
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct tenstorrent_dma_enable data;
+	u32 argsz;
+	long ret;
+
+	if (!tt_dev->dev_class->dma_enable)
+		return -EOPNOTSUPP;
+
+	if (get_user(argsz, &arg->argsz) != 0)
+		return -EFAULT;
+
+	if (argsz < sizeof(data))
+		return -EINVAL;
+
+	// Bounds how much user memory the zero check below has to read.
+	if (argsz > PAGE_SIZE)
+		return -E2BIG;
+
+	ret = copy_struct_from_user(&data, sizeof(data), arg, argsz);
+	if (ret)
+		return ret;
+
+	if (data.flags != 0)
+		return -EINVAL;
+
+	mutex_lock(&tt_dev->chardev_mutex);
+	if (!priv->dma_enabled) {
+		ret = tt_dev->dev_class->dma_enable(tt_dev);
+		priv->dma_enabled = (ret == 0);
+	}
+	mutex_unlock(&tt_dev->chardev_mutex);
+
+	return ret;
 }
 
 // An fd votes for power unless it is power-aware and has requested nothing.
@@ -1329,6 +1381,10 @@ static long tt_cdev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			ret = ioctl_read_events(priv, (struct tenstorrent_read_events __user *)arg);
 			break;
 
+		case TENSTORRENT_IOCTL_DMA_ENABLE:
+			ret = ioctl_dma_enable(priv, (struct tenstorrent_dma_enable __user *)arg);
+			break;
+
 		default:
 			ret = -EINVAL;
 			break;
@@ -1630,6 +1686,8 @@ static int tt_cdev_release(struct inode *inode, struct file *file)
 	mutex_unlock(&tt_dev->arc_msg_mutex);
 
 	mutex_lock(&tt_dev->chardev_mutex);
+
+	release_dma_locked(priv);
 
 	list_del(&priv->open_fd);
 

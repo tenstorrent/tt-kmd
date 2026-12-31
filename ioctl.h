@@ -32,6 +32,7 @@
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
 #define TENSTORRENT_IOCTL_READ_EVENTS		_IO(TENSTORRENT_IOCTL_MAGIC, 20)
+#define TENSTORRENT_IOCTL_DMA_ENABLE		_IO(TENSTORRENT_IOCTL_MAGIC, 25)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -675,6 +676,40 @@ struct tenstorrent_read_events {
 	__u32 status;
 	__u32 reserved;
 	__u64 events_ptr;
+};
+
+/**
+ * TENSTORRENT_IOCTL_DMA_ENABLE - Reserve the device's DMA engine resources
+ *
+ * Driver-run DMA needs nine 2 MiB TLB windows. They come from the pool that
+ * ALLOCATE_TLB serves and are shared by every fd that enables DMA on the
+ * device: the first one takes them, and they return to the pool when the last
+ * one is closed. They cannot be freed, configured, mapped or exported through
+ * the TLB ioctls.
+ *
+ * Enabling DMA again on the same fd has no effect. There is no way to disable
+ * it other than closing the fd. A device reset that invalidates the fd also
+ * ends its use of the windows; the fd that issued the reset keeps it.
+ *
+ * Returns:
+ * - -EOPNOTSUPP: the device is not a Blackhole, its firmware is not running
+ *   (perhaps only not yet, soon after a reset) or does not leave an HDMA channel
+ *   to the driver (that takes 19.18.0 or newer), or the driver did not get the
+ *   interrupt vector that DMA completions need.
+ *   Vectors are assigned when the driver binds to the device, so after an
+ *   in-place update from older firmware the driver must be reloaded.
+ * - -ENOSPC: fewer than nine 2 MiB windows are free. None are taken.
+ * - -EINVAL: @argsz is too small, or @flags is not 0.
+ * - -E2BIG: @argsz covers non-zero bytes past the end of the struct as this
+ *   driver knows it, or is larger than a page.
+ *
+ * @argsz: The caller's sizeof(struct tenstorrent_dma_enable). May be larger than
+ *         the driver's, as long as the extra bytes are 0.
+ * @flags: Reserved for future use, must be 0.
+ */
+struct tenstorrent_dma_enable {
+	__u32 argsz;
+	__u32 flags;
 };
 
 #endif

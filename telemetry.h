@@ -48,6 +48,7 @@ enum tt_telemetry_tags {
 };
 
 // Feature flags in TELEMETRY_FW_ACTIVE_CONFIG_0: set while the feature is enabled.
+#define TELEMETRY_FEATURE_HDMA_HOST_CHANNEL_1 BIT(3)
 #define TELEMETRY_FEATURE_DEVICE_EVENTS BIT(4)
 
 struct tenstorrent_sysfs_attr {

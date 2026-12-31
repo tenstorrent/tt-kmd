@@ -1227,6 +1227,74 @@ static int blackhole_set_power_state(struct tenstorrent_device *tt_dev, struct t
 	return arc_msg_send_sync(&bh->tt, &msg);
 }
 
+static bool blackhole_fw_leaves_hdma_channel(struct blackhole_device *bh)
+{
+	struct telem_cache_entry entry = {
+		.tag_id = TELEMETRY_FW_ACTIVE_CONFIG_0,
+		.address = TELEM_ADDR_INVALID,
+	};
+	u32 active_config;
+
+	// Ask the chip rather than trust fw_ready, which RESTORE_STATE and resume
+	// do not refresh: the table is not valid until firmware has booted.
+	if (blackhole_check_fw_ready(&bh->tt) != 0)
+		return false;
+
+	// The device's telemetry cache only has the tags sysfs and hwmon show.
+	if (blackhole_populate_telemetry_cache(&bh->tt, &entry, 1) != 0 ||
+	    entry.address == TELEM_ADDR_INVALID)
+		return false;
+
+	// All-ones means the chip stopped responding.
+	if (csm_read32(bh, entry.address, &active_config) != 0 || active_config == U32_MAX)
+		return false;
+
+	return active_config & TELEMETRY_FEATURE_HDMA_HOST_CHANNEL_1;
+}
+
+static int blackhole_dma_enable(struct tenstorrent_device *tt_dev)
+{
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
+	int i;
+
+	lockdep_assert_held(&tt_dev->chardev_mutex);
+
+	// Completions do not share firmware's vector.
+	if (tt_dev->interrupt_vectors <= BH_HDMA_MSI_VECTOR || !blackhole_fw_leaves_hdma_channel(bh))
+		return -EOPNOTSUPP;
+
+	if (bh->dma_users == 0) {
+		for (i = 0; i < BH_DMA_TLBS; i++) {
+			int id = tenstorrent_device_allocate_tlb(tt_dev, TLB_2M_WINDOW_SIZE);
+
+			if (id < 0) {
+				while (i--)
+					tenstorrent_device_free_tlb(tt_dev, bh->dma_tlbs[i]);
+				return id == -ENOMEM ? -ENOSPC : id;
+			}
+
+			bh->dma_tlbs[i] = id;
+		}
+	}
+
+	bh->dma_users++;
+	return 0;
+}
+
+static void blackhole_dma_disable(struct tenstorrent_device *tt_dev)
+{
+	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
+	int i;
+
+	lockdep_assert_held(&tt_dev->chardev_mutex);
+
+	if (--bh->dma_users > 0)
+		return;
+
+	for (i = 0; i < BH_DMA_TLBS; i++)
+		tenstorrent_device_free_tlb(tt_dev, bh->dma_tlbs[i]);
+}
+
 struct tenstorrent_device_class blackhole_class = {
 	.name = "Blackhole",
 	.instance_size = sizeof(struct blackhole_device),
@@ -1267,5 +1335,7 @@ struct tenstorrent_device_class blackhole_class = {
 	.csm_write32 = blackhole_csm_write32,
 	.arc_msg_locate_queue = blackhole_arc_msg_locate_queue,
 	.arc_msg_trigger = blackhole_arc_msg_trigger,
+	.dma_enable = blackhole_dma_enable,
+	.dma_disable = blackhole_dma_disable,
 	.set_power_state = blackhole_set_power_state,
 };

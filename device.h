@@ -173,6 +173,11 @@ struct tenstorrent_device_class {
 	int (*csm_write32)(struct tenstorrent_device *ttdev, u64 addr, u32 value);
 	int (*arc_msg_locate_queue)(struct tenstorrent_device *ttdev, u32 *queue_base, u32 *num_entries);
 	void (*arc_msg_trigger)(struct tenstorrent_device *ttdev);
+	// Optional. Called once for each fd that starts or stops using DMA, with
+	// chardev_mutex held. dma_disable must not touch the hardware: the device
+	// may be detached.
+	int (*dma_enable)(struct tenstorrent_device *ttdev);
+	void (*dma_disable)(struct tenstorrent_device *ttdev);
 	int (*set_power_state)(struct tenstorrent_device *ttdev, struct tenstorrent_power_state *power_state);
 	int (*read_telemetry_tag)(struct tenstorrent_device *ttdev, u64 address, u32 *value);
 	int (*populate_telemetry_cache)(struct tenstorrent_device *ttdev,

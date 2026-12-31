@@ -281,6 +281,25 @@ void VerifyBadConfRejectedWormhole(const EnumeratedDevice &dev)
             THROW_TEST_FAILURE("Configured TLB with bad address");
     }
 
+    // Invalid static_vc, nonzero Wormhole buddy/class, and nonzero reserved fields must fail.
+    for (uint32_t tlb_id : tlb_ids) {
+        const tenstorrent_noc_tlb_config bad_configs[] = {
+            { .static_vc = 2 },
+            { .static_vc = 1, .static_vc_buddy = 1 },
+            { .static_vc = 1, .static_vc_class = 1 },
+            { .reserved0 = 1 },
+            { .reserved1 = { 1, 0 } },
+            { .reserved1 = { 0, 1 } },
+        };
+        for (const auto &cfg : bad_configs) {
+            tenstorrent_configure_tlb configure_tlb{};
+            configure_tlb.in.id = tlb_id;
+            configure_tlb.in.config = cfg;
+            if (ioctl(fd, TENSTORRENT_IOCTL_CONFIGURE_TLB, &configure_tlb) == 0 || errno != EINVAL)
+                THROW_TEST_FAILURE("Configured Wormhole TLB with invalid static_vc/reserved fields");
+        }
+    }
+
     for (uint32_t id : tlb_ids) {
         tenstorrent_free_tlb free_tlb{};
         free_tlb.in.id = id;
@@ -509,6 +528,41 @@ void VerifyBadConfiRejectedBlackhole(const EnumeratedDevice &dev)
         configure_tlb.in.config = config;
         if (ioctl(fd, TENSTORRENT_IOCTL_CONFIGURE_TLB, &configure_tlb) == 0)
             THROW_TEST_FAILURE("Configured TLB with misaligned address");
+    }
+
+    // Validate static_vc, static_vc_buddy, static_vc_class, and reserved fields.
+    for (uint32_t tlb_id : tlb_ids) {
+        const tenstorrent_noc_tlb_config bad_configs[] = {
+            { .static_vc = 2 },
+            { .static_vc = 1, .static_vc_buddy = 2 },
+            { .static_vc = 1, .static_vc_class = 4 },
+            { .static_vc = 0, .static_vc_buddy = 1 },
+            { .static_vc = 0, .static_vc_class = 1 },
+            { .reserved0 = 1 },
+            { .reserved1 = { 1, 0 } },
+            { .reserved1 = { 0, 1 } },
+        };
+        for (const auto &cfg : bad_configs) {
+            tenstorrent_configure_tlb configure_tlb{};
+            configure_tlb.in.id = tlb_id;
+            configure_tlb.in.config = cfg;
+            if (ioctl(fd, TENSTORRENT_IOCTL_CONFIGURE_TLB, &configure_tlb) == 0 || errno != EINVAL)
+                THROW_TEST_FAILURE("Configured Blackhole TLB with invalid static_vc/reserved fields");
+        }
+
+        const tenstorrent_noc_tlb_config good_configs[] = {
+            { .static_vc = 1, .static_vc_buddy = 0, .static_vc_class = 0 },
+            { .static_vc = 1, .static_vc_buddy = 1, .static_vc_class = 0 },
+            { .static_vc = 1, .static_vc_buddy = 0, .static_vc_class = 2 },
+            { .static_vc = 1, .static_vc_buddy = 1, .static_vc_class = 3 },
+        };
+        for (const auto &cfg : good_configs) {
+            tenstorrent_configure_tlb configure_tlb{};
+            configure_tlb.in.id = tlb_id;
+            configure_tlb.in.config = cfg;
+            if (ioctl(fd, TENSTORRENT_IOCTL_CONFIGURE_TLB, &configure_tlb) != 0)
+                THROW_TEST_FAILURE("Failed to configure Blackhole TLB with valid static_vc buddy/class");
+        }
     }
 
     for (uint32_t id : tlb_ids) {

@@ -101,6 +101,17 @@ void tenstorrent_tlb_export_put(struct tenstorrent_device *tt_dev, unsigned int 
 int tenstorrent_device_configure_tlb(struct tenstorrent_device *tt_dev, int tlb,
 				     struct tenstorrent_noc_tlb_config *config)
 {
+	if (config->reserved0 || config->reserved1[0] || config->reserved1[1])
+		return -EINVAL;
+
+	if (config->static_vc > 1 || config->static_vc_buddy > 1 ||
+	    config->static_vc_class > 3)
+		return -EINVAL;
+
+	if (!config->static_vc &&
+	    (config->static_vc_buddy || config->static_vc_class))
+		return -EINVAL;
+
 	if (tt_dev->dev_class->configure_tlb)
 		return tt_dev->dev_class->configure_tlb(tt_dev, tlb, config);
 

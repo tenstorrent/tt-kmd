@@ -31,6 +31,7 @@ void TestNocIo(const EnumeratedDevice &dev);
 void TestEvents(const EnumeratedDevice &dev);
 void TestEventsReset(const EnumeratedDevice &dev);
 void TestMapRestricted(const EnumeratedDevice &dev);
+void TestDmaTransfer(const EnumeratedDevice &dev);
 
 int main(int argc, char *argv[])
 {
@@ -75,6 +76,7 @@ int main(int argc, char *argv[])
         TestTlbs(d);
         TestTlbExport(d);
         TestNocIo(d);
+        TestDmaTransfer(d);
         TestMappingsDebugfs(d);
         TestProcfsPids(d);
         TestExcl(d);

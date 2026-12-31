@@ -332,6 +332,14 @@ struct tenstorrent_free_tlb {
 	struct tenstorrent_free_tlb_out out;
 };
 
+/*
+ * static_vc enables static virtual channel routing for the TLB window (0 or 1).
+ * On Wormhole, static VCs are hardwired by hardware; static_vc_buddy and
+ * static_vc_class must be 0.
+ * On Blackhole, static_vc_buddy (0..1) and static_vc_class (0..3) select the
+ * 3-bit static VC when static_vc == 1 (and must be 0 when static_vc == 0).
+ * One Blackhole static VC must not carry both reads and writes.
+ */
 struct tenstorrent_noc_tlb_config {
 	__u64 addr;
 	__u16 x_end;
@@ -343,7 +351,9 @@ struct tenstorrent_noc_tlb_config {
 	__u8 ordering;
 	__u8 linked;
 	__u8 static_vc;
-	__u8 reserved0[3];
+	__u8 static_vc_buddy;	/* Blackhole: 0..1 */
+	__u8 static_vc_class;	/* Blackhole: 0..3 */
+	__u8 reserved0;
 	__u32 reserved1[2];
 };
 

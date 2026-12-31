@@ -158,7 +158,8 @@ struct TLB_2M_REG {
 			u64 linked : 1;
 			u64 use_static_vc : 1;
 			u64 stream_header : 1;
-			u64 static_vc : 3;
+			u64 static_vc_buddy : 1;
+			u64 static_vc_class : 2;
 			u64 reserved : 18;
 		};
 	};
@@ -184,7 +185,8 @@ struct TLB_4G_REG {
 			u32 linked : 1;
 			u32 use_static_vc : 1;
 			u32 stream_header : 1;
-			u32 static_vc : 3;
+			u32 static_vc_buddy : 1;
+			u32 static_vc_class : 2;
 			u32 reserved : 29;
 		};
 	};
@@ -211,6 +213,8 @@ static int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
 	reg.ordering = config->ordering;
 	reg.linked = config->linked;
 	reg.use_static_vc = config->static_vc;
+	reg.static_vc_buddy = config->static_vc_buddy;
+	reg.static_vc_class = config->static_vc_class;
 
 	iowrite32(reg.low32, regs + 0);
 	iowrite32(reg.mid32, regs + 4);
@@ -246,6 +250,8 @@ static int blackhole_configure_tlb_4G(struct blackhole_device *bh, int tlb,
 	reg.ordering = config->ordering;
 	reg.linked = config->linked;
 	reg.use_static_vc = config->static_vc;
+	reg.static_vc_buddy = config->static_vc_buddy;
+	reg.static_vc_class = config->static_vc_class;
 
 	iowrite32(reg.low32, regs + 0);
 	iowrite32(reg.mid32, regs + 4);

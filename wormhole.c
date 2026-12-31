@@ -832,6 +832,9 @@ static int wh_configure_tlb(struct wormhole_device *wh, int tlb,
 	if (tlb < 0 || tlb >= TLB_WINDOW_COUNT)
 		return -EINVAL;
 
+	if (config->static_vc_buddy || config->static_vc_class)
+		return -EINVAL;
+
 	if (construct_tlb_config(config, tlb, &regs))
 		return -EINVAL;
 

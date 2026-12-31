@@ -7,6 +7,12 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 #include "device.h"
+#include "blackhole_dma.h"
+
+// Firmware that leaves HDMA channel 1 to the host advertises 2 MSI vectors:
+// vector 0 for its own MSIs, vector 1 for HDMA completions.
+#define BH_MSI_VECTORS 2
+#define BH_HDMA_MSI_VECTOR 1
 
 #define BH_DMA_DATA_TLBS 8
 #define BH_DMA_TLBS (BH_DMA_DATA_TLBS + 1)
@@ -21,10 +27,13 @@ struct blackhole_device {
 	u8 __iomem *bar2_mapping;
 
 	// 2M windows for the HDMA engine: the data windows, then the one it
-	// fetches descriptors through. Allocated while dma_users is nonzero.
-	// Guarded by chardev_mutex.
+	// fetches descriptors through. Allocated while dma_users is nonzero, and
+	// longer if the engine won't stop. Guarded by chardev_mutex.
 	unsigned int dma_tlbs[BH_DMA_TLBS];
+	bool dma_tlbs_allocated;
 	unsigned int dma_users;	// fds with DMA enabled
+
+	struct bh_dma dma;
 
 	u8 saved_mps;
 	bool mps_saved;
@@ -43,5 +52,11 @@ struct blackhole_device {
 
 #define tt_dev_to_bh_dev(ttdev) \
 	container_of((ttdev), struct blackhole_device, tt)
+
+int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
+			       struct tenstorrent_noc_tlb_config *config);
+bool blackhole_detect_pcie_noc_x(struct blackhole_device *bh, u32 *noc_x);
+int blackhole_fw_leaves_hdma_channel(struct blackhole_device *bh, bool *leaves);
+bool blackhole_dma_supported(struct blackhole_device *bh);
 
 #endif

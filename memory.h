@@ -62,7 +62,9 @@ void tenstorrent_forget_iatus(struct tenstorrent_device *tt_dev);
 void tenstorrent_remove_memory_cleanup(struct tenstorrent_device *tt_dev);
 void tenstorrent_revoke_tlb_dmabufs(struct tenstorrent_device *tt_dev);
 bool tenstorrent_has_tlb_dmabuf_exports(struct tenstorrent_device *tt_dev);
+void tenstorrent_release_dma_memory(struct tenstorrent_device *tt_dev);
 bool is_iommu_translated(struct device *dev);
+bool tenstorrent_is_dma_source(struct chardev_private *priv, u64 addr, u64 size);
 void tenstorrent_flush_iotlb(struct device *dev);
 void *tenstorrent_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
 				     struct page ***held_pages);

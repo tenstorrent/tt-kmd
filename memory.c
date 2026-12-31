@@ -19,6 +19,7 @@
 #include <linux/dma-buf.h>
 #include <linux/module.h>
 #include <linux/dma-resv.h>
+#include <linux/overflow.h>
 
 #include "chardev_private.h"
 #include "device.h"
@@ -434,25 +435,29 @@ void tenstorrent_remove_memory_cleanup(struct tenstorrent_device *tt_dev)
 	mutex_unlock(&tt_dev->chardev_mutex);
 }
 
-static void unpin_pinned_page_range(struct chardev_private *priv,
-	struct pinned_page_range *pinning)
+static void free_pinned_page_range(struct tenstorrent_device *tt_dev, struct pinned_page_range *pinning)
 {
 	enum dma_data_direction dir = pinning->read_only ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
 
-	teardown_outbound_iatu(priv, pinning->outbound_iatu_region);
-
-	dma_unmap_sgtable(&priv->device->pdev->dev, &pinning->dma_mapping, dir, 0);
+	dma_unmap_sgtable(&tt_dev->pdev->dev, &pinning->dma_mapping, dir, 0);
 	free_chained_sgt(&pinning->dma_mapping);
 
 	// The pin may be the last reference to these pages.  Make sure the device
 	// can no longer reach them before it is dropped.
-	tenstorrent_flush_iotlb(&priv->device->pdev->dev);
+	tenstorrent_flush_iotlb(&tt_dev->pdev->dev);
 
 	unpin_user_pages_dirty_lock(pinning->pages, pinning->page_count, !pinning->read_only);
 	vfree(pinning->pages);
 
 	list_del(&pinning->list);
 	kfree(pinning);
+}
+
+static void unpin_pinned_page_range(struct chardev_private *priv,
+	struct pinned_page_range *pinning)
+{
+	teardown_outbound_iatu(priv, pinning->outbound_iatu_region);
+	free_pinned_page_range(priv->device, pinning);
 }
 
 struct peer_resource_mapping {
@@ -1034,6 +1039,14 @@ long ioctl_unpin_pages(struct chardev_private *priv,
 
 	mutex_lock(&priv->mutex);
 
+	// The fd's DMA may be reading any of its pinnings. DMA_TRANSFER checks
+	// sources and counts the request under priv->mutex, so this can't miss
+	// one.
+	if (atomic_read(&priv->dma_inflight) != 0) {
+		mutex_unlock(&priv->mutex);
+		return -EBUSY;
+	}
+
 	list_for_each_entry_safe(pinning, tmp_pinning, &priv->pinnings, list) {
 		if (pinning->virtual_address != in.virtual_address)
 			continue;
@@ -1050,6 +1063,43 @@ long ioctl_unpin_pages(struct chardev_private *priv,
 
 	mutex_unlock(&priv->mutex);
 	return ret;
+}
+
+// Whether [addr, addr + size) lies inside one of the fd's pinnings or DMA
+// buffers, as the device sees them: by IOVA, or by physical address without
+// an IOMMU. Caller holds priv->mutex.
+bool tenstorrent_is_dma_source(struct chardev_private *priv, u64 addr, u64 size)
+{
+	struct pinned_page_range *pinning;
+	struct dmabuf *dmabuf;
+	unsigned int i;
+	u64 end;
+
+	lockdep_assert_held(&priv->mutex);
+
+	if (check_add_overflow(addr, size, &end))
+		return false;
+
+	list_for_each_entry(pinning, &priv->pinnings, list) {
+		u64 base;
+
+		// PIN_PAGES maps through the IOMMU when there is one, and
+		// otherwise insists the pages are physically contiguous.
+		if (pinning->dma_mapping.sgl)
+			base = sg_dma_address(pinning->dma_mapping.sgl);
+		else
+			base = page_to_phys(pinning->pages[0]);
+
+		if (addr >= base && end <= base + ((u64)pinning->page_count << PAGE_SHIFT))
+			return true;
+	}
+
+	hash_for_each(priv->dmabufs, i, dmabuf, hash_chain) {
+		if (addr >= dmabuf->phys && end <= dmabuf->phys + dmabuf->size)
+			return true;
+	}
+
+	return false;
 }
 
 long ioctl_map_peer_bar(struct chardev_private *priv,
@@ -1966,6 +2016,59 @@ int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma)
 	}
 }
 
+// Move the memory a stuck DMA engine may be reading from a closing fd to the
+// device. Its outbound iATU regions go all the same: the engine doesn't use
+// them.
+static void keep_dma_memory(struct chardev_private *priv)
+{
+	struct tenstorrent_device *tt_dev = priv->device;
+	struct pinned_page_range *pinning;
+	struct hlist_node *tmp_dmabuf;
+	struct dmabuf *dmabuf;
+	unsigned int i;
+
+	lockdep_assert_held(&priv->mutex);
+
+	dev_warn(&tt_dev->pdev->dev, "DMA hasn't stopped; keeping the memory of a closed fd until the device is reset\n");
+
+	hash_for_each_safe(priv->dmabufs, i, tmp_dmabuf, dmabuf, hash_chain) {
+		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);
+		hash_del(&dmabuf->hash_chain);
+		hlist_add_head(&dmabuf->hash_chain, &tt_dev->kept_dmabufs);
+	}
+
+	list_for_each_entry(pinning, &priv->pinnings, list)
+		teardown_outbound_iatu(priv, pinning->outbound_iatu_region);
+	list_splice_init(&priv->pinnings, &tt_dev->kept_pinnings);
+}
+
+// The device's DMA engine is known to have stopped: let go of the memory that
+// was kept for it, whether its fd is closed or still open. Caller holds
+// reset_rwsem for write, or otherwise keeps the fds from running, with every
+// DMA request ended.
+void tenstorrent_release_dma_memory(struct tenstorrent_device *tt_dev)
+{
+	struct pinned_page_range *pinning, *tmp_pinning;
+	struct chardev_private *priv;
+	struct hlist_node *tmp_dmabuf;
+	struct dmabuf *dmabuf;
+
+	mutex_lock(&tt_dev->chardev_mutex);
+	list_for_each_entry(priv, &tt_dev->open_fds_list, open_fd)
+		atomic_set(&priv->dma_inflight, 0);
+	mutex_unlock(&tt_dev->chardev_mutex);
+
+	hlist_for_each_entry_safe(dmabuf, tmp_dmabuf, &tt_dev->kept_dmabufs, hash_chain) {
+		tenstorrent_dma_free_coherent(&tt_dev->pdev->dev, dmabuf->size, dmabuf->ptr,
+					      dmabuf->phys, dmabuf->held_pages);
+		hlist_del(&dmabuf->hash_chain);
+		kfree(dmabuf);
+	}
+
+	list_for_each_entry_safe(pinning, tmp_pinning, &tt_dev->kept_pinnings, list)
+		free_pinned_page_range(tt_dev, pinning);
+}
+
 void tenstorrent_memory_cleanup(struct chardev_private *priv)
 {
 	struct tenstorrent_device *tt_dev = priv->device;
@@ -1976,6 +2079,11 @@ void tenstorrent_memory_cleanup(struct chardev_private *priv)
 	struct peer_resource_mapping *peer_mapping, *tmp_peer_mapping;
 
 	mutex_lock(&priv->mutex);
+
+	// A blocked DMA_TRANSFER holds the file open, so by now only an engine that
+	// wouldn't stop can still be reading.
+	if (atomic_read(&priv->dma_inflight) != 0)
+		keep_dma_memory(priv);
 
 	hash_for_each_safe(priv->dmabufs, i, tmp_dmabuf, dmabuf, hash_chain) {
 		teardown_outbound_iatu(priv, dmabuf->outbound_iatu_region);

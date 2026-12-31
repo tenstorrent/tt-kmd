@@ -102,6 +102,13 @@ struct tenstorrent_device {
 	struct mutex iatu_mutex;
 	struct tenstorrent_outbound_iatu_region outbound_iatus[TENSTORRENT_MAX_OUTBOUND_IATU_REGIONS];
 
+	// Memory of a closed fd that a DMA engine which won't stop may still be
+	// reading: struct pinned_page_range.list and struct dmabuf.hash_chain.
+	// One fd at most can be in that position, so its close() has the lists
+	// to itself; tenstorrent_release_dma_memory() empties them.
+	struct list_head kept_pinnings;
+	struct hlist_head kept_dmabufs;
+
 	struct attribute **telemetry_attrs;
 	struct attribute_group telemetry_group;
 
@@ -178,6 +185,19 @@ struct tenstorrent_device_class {
 	// may be detached.
 	int (*dma_enable)(struct tenstorrent_device *ttdev);
 	void (*dma_disable)(struct tenstorrent_device *ttdev);
+	// Present if dma_enable is. Run a host-to-device DMA_TRANSFER to its end, for
+	// an fd with DMA enabled. Called with reset_rwsem held shared; may drop and retake it.
+	// Sets error_index if a descriptor is the reason for an -EINVAL.
+	long (*dma_transfer)(struct chardev_private *priv, const struct tenstorrent_dma_transfer *args,
+			     u32 *error_index);
+	// Present if dma_enable is. Stop DMA and end every request.
+	// Called with reset_rwsem held for write; reachable says whether the
+	// hardware may be touched.
+	void (*dma_quiesce)(struct tenstorrent_device *ttdev, bool reachable);
+	// Optional. Called before bus mastering is enabled, once firmware is ready
+	// or has been given up on. Stop DMA that an earlier binding of the driver
+	// left running. Returns false if there may still be some.
+	bool (*dma_stop_leftover)(struct tenstorrent_device *ttdev);
 	int (*set_power_state)(struct tenstorrent_device *ttdev, struct tenstorrent_power_state *power_state);
 	int (*read_telemetry_tag)(struct tenstorrent_device *ttdev, u64 address, u32 *value);
 	int (*populate_telemetry_cache)(struct tenstorrent_device *ttdev,

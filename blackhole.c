@@ -102,11 +102,6 @@
 #define FW_LOG_SUBCMD_SETUP   0x1
 #define FW_LOG_SUBCMD_RELEASE 0x2
 
-// Firmware that leaves HDMA channel 1 to the host advertises 2 MSI vectors:
-// vector 0 for its own MSIs, vector 1 for HDMA completions.
-#define BH_MSI_VECTORS 2
-#define BH_HDMA_MSI_VECTOR 1
-
 #define IATU_BASE 0x1000	// Relative to the start of BAR2
 #define IATU_OUTBOUND 0
 #define IATU_OUTBOUND_REGIONS 16
@@ -196,8 +191,8 @@ struct TLB_4G_REG {
 };
 static_assert(sizeof(struct TLB_4G_REG) == TLB_REG_SIZE, "TLB_4G_REG size mismatch");
 
-static int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
-				      struct tenstorrent_noc_tlb_config *config)
+int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
+			       struct tenstorrent_noc_tlb_config *config)
 {
 	u8 __iomem *regs = bh->tlb_regs + (tlb * TLB_REG_SIZE);
 	struct TLB_2M_REG reg = { 0 };
@@ -378,7 +373,7 @@ static int blackhole_csm_write32(struct tenstorrent_device *tt_dev, u64 addr, u3
 }
 
 // BH has two PCIE instances, the function reads NOC ID to find out which one is active
-static bool blackhole_detect_pcie_noc_x(struct blackhole_device *bh, u32 *noc_x) {
+bool blackhole_detect_pcie_noc_x(struct blackhole_device *bh, u32 *noc_x) {
 	*noc_x = ioread32(bh->noc2axi_cfg + NOC_ID_OFFSET) & 0x3F;
 	return (*noc_x == 2 || *noc_x == 11);
 }
@@ -931,9 +926,10 @@ static void blackhole_interrupt(struct tenstorrent_device *tt_dev, unsigned int 
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
 
-	// Vector 1 is for HDMA completions; nothing programs the engine yet.
-	if (vector == BH_HDMA_MSI_VECTOR)
+	if (vector == BH_HDMA_MSI_VECTOR) {
+		bh_dma_interrupt(bh);
 		return;
+	}
 
 	fw_log_interrupt(&tt_dev->fw_log);
 
@@ -1011,6 +1007,8 @@ static bool blackhole_init(struct tenstorrent_device *tt_dev)
 	set_bit(KERNEL_TLB_INDEX, tt_dev->tlbs);
 	mutex_init(&bh->kernel_tlb_mutex);
 
+	bh_dma_init(bh);
+
 	// Initialize once and reserve the device-lifetime DMA buffer. The MSI
 	// handler may schedule work after the firmware handshake, which happens
 	// later in blackhole_init_hardware().
@@ -1052,6 +1050,32 @@ static int blackhole_check_fw_ready(struct tenstorrent_device *tt_dev)
 	return -EAGAIN;
 }
 
+static void blackhole_free_dma_tlbs(struct blackhole_device *bh)
+{
+	int i;
+
+	lockdep_assert_held(&bh->tt.chardev_mutex);
+
+	for (i = 0; i < BH_DMA_TLBS; i++)
+		tenstorrent_device_free_tlb(&bh->tt, bh->dma_tlbs[i]);
+	bh->dma_tlbs_allocated = false;
+}
+
+// If a DMA channel that wouldn't stop has stopped by now, release what was kept
+// for it.
+static void blackhole_recover_dma(struct blackhole_device *bh)
+{
+	if (!bh_dma_recover(bh))
+		return;
+
+	tenstorrent_release_dma_memory(&bh->tt);
+
+	mutex_lock(&bh->tt.chardev_mutex);
+	if (bh->dma_tlbs_allocated && bh->dma_users == 0)
+		blackhole_free_dma_tlbs(bh);
+	mutex_unlock(&bh->tt.chardev_mutex);
+}
+
 static bool blackhole_init_hardware(struct tenstorrent_device *tt_dev)
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
@@ -1059,6 +1083,8 @@ static bool blackhole_init_hardware(struct tenstorrent_device *tt_dev)
 	struct arc_msg msg = { 0 };
 
 	pcie_set_readrq(pdev, MAX_MRRS);
+
+	blackhole_recover_dma(bh);
 
 	// Firmware may have changed since the ring was found (reset, resume), so
 	// find it again below.
@@ -1127,6 +1153,8 @@ static void blackhole_cleanup(struct tenstorrent_device *tt_dev)
 	// access) so the buffer is always released even on an unreachable
 	// device. Firmware was asked to stop in blackhole_cleanup_hardware.
 	fw_log_free(&tt_dev->fw_log);
+
+	bh_dma_cleanup(bh);
 
 	// IRQs are disabled by now.  Remove skips cleanup_hardware on an
 	// unreachable device, so the work may still be queued: drain it before
@@ -1227,29 +1255,53 @@ static int blackhole_set_power_state(struct tenstorrent_device *tt_dev, struct t
 	return arc_msg_send_sync(&bh->tt, &msg);
 }
 
-static bool blackhole_fw_leaves_hdma_channel(struct blackhole_device *bh)
+// Find out whether firmware leaves HDMA read channel 1 to the driver. Returns an
+// error if it can't be told.
+int blackhole_fw_leaves_hdma_channel(struct blackhole_device *bh, bool *leaves)
 {
 	struct telem_cache_entry entry = {
 		.tag_id = TELEMETRY_FW_ACTIVE_CONFIG_0,
 		.address = TELEM_ADDR_INVALID,
 	};
 	u32 active_config;
+	int r;
 
 	// Ask the chip rather than trust fw_ready, which RESTORE_STATE and resume
 	// do not refresh: the table is not valid until firmware has booted.
-	if (blackhole_check_fw_ready(&bh->tt) != 0)
-		return false;
+	r = blackhole_check_fw_ready(&bh->tt);
+	if (r)
+		return r;
 
 	// The device's telemetry cache only has the tags sysfs and hwmon show.
-	if (blackhole_populate_telemetry_cache(&bh->tt, &entry, 1) != 0 ||
-	    entry.address == TELEM_ADDR_INVALID)
-		return false;
+	r = blackhole_populate_telemetry_cache(&bh->tt, &entry, 1);
+	if (r)
+		return r;
+
+	// Firmware that doesn't know the tag doesn't leave the channel either.
+	if (entry.address == TELEM_ADDR_INVALID) {
+		*leaves = false;
+		return 0;
+	}
+
+	r = csm_read32(bh, entry.address, &active_config);
+	if (r)
+		return r;
 
 	// All-ones means the chip stopped responding.
-	if (csm_read32(bh, entry.address, &active_config) != 0 || active_config == U32_MAX)
-		return false;
+	if (active_config == U32_MAX)
+		return -EIO;
 
-	return active_config & TELEMETRY_FEATURE_HDMA_HOST_CHANNEL_1;
+	*leaves = active_config & TELEMETRY_FEATURE_HDMA_HOST_CHANNEL_1;
+	return 0;
+}
+
+bool blackhole_dma_supported(struct blackhole_device *bh)
+{
+	bool leaves;
+
+	// Completions do not share firmware's vector.
+	return bh->tt.interrupt_vectors > BH_HDMA_MSI_VECTOR &&
+	       blackhole_fw_leaves_hdma_channel(bh, &leaves) == 0 && leaves;
 }
 
 static int blackhole_dma_enable(struct tenstorrent_device *tt_dev)
@@ -1259,11 +1311,10 @@ static int blackhole_dma_enable(struct tenstorrent_device *tt_dev)
 
 	lockdep_assert_held(&tt_dev->chardev_mutex);
 
-	// Completions do not share firmware's vector.
-	if (tt_dev->interrupt_vectors <= BH_HDMA_MSI_VECTOR || !blackhole_fw_leaves_hdma_channel(bh))
+	if (!blackhole_dma_supported(bh))
 		return -EOPNOTSUPP;
 
-	if (bh->dma_users == 0) {
+	if (!bh->dma_tlbs_allocated) {
 		for (i = 0; i < BH_DMA_TLBS; i++) {
 			int id = tenstorrent_device_allocate_tlb(tt_dev, TLB_2M_WINDOW_SIZE);
 
@@ -1275,6 +1326,7 @@ static int blackhole_dma_enable(struct tenstorrent_device *tt_dev)
 
 			bh->dma_tlbs[i] = id;
 		}
+		bh->dma_tlbs_allocated = true;
 	}
 
 	bh->dma_users++;
@@ -1284,15 +1336,14 @@ static int blackhole_dma_enable(struct tenstorrent_device *tt_dev)
 static void blackhole_dma_disable(struct tenstorrent_device *tt_dev)
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
-	int i;
 
 	lockdep_assert_held(&tt_dev->chardev_mutex);
 
 	if (--bh->dma_users > 0)
 		return;
 
-	for (i = 0; i < BH_DMA_TLBS; i++)
-		tenstorrent_device_free_tlb(tt_dev, bh->dma_tlbs[i]);
+	if (bh_dma_turn_off(bh))
+		blackhole_free_dma_tlbs(bh);
 }
 
 struct tenstorrent_device_class blackhole_class = {
@@ -1337,5 +1388,8 @@ struct tenstorrent_device_class blackhole_class = {
 	.arc_msg_trigger = blackhole_arc_msg_trigger,
 	.dma_enable = blackhole_dma_enable,
 	.dma_disable = blackhole_dma_disable,
+	.dma_transfer = bh_dma_transfer,
+	.dma_quiesce = bh_dma_quiesce,
+	.dma_stop_leftover = bh_dma_stop_leftover,
 	.set_power_state = blackhole_set_power_state,
 };

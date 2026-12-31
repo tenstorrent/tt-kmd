@@ -41,8 +41,24 @@ out_pci_alloc_irq_vectors_failed:
 void tenstorrent_disable_interrupts(struct tenstorrent_device *tt_dev)
 {
 	if (tt_dev->interrupt_enabled) {
-		free_irq(pci_irq_vector(tt_dev->pdev, 0), tt_dev);
-		pci_free_irq_vectors(tt_dev->pdev);
+		struct pci_dev *pdev = tt_dev->pdev;
+
+		/*
+		 * free_irq() deactivates the MSI vector and zeroes its address
+		 * while MSI Enable is still set until pci_free_irq_vectors().
+		 * Clear MSI Enable first so Blackhole software-generated MSIs
+		 * do not target bus address 0 during that window.
+		 */
+		if (pdev->msi_enabled && pdev->msi_cap) {
+			u16 ctrl;
+
+			pci_read_config_word(pdev, pdev->msi_cap + PCI_MSI_FLAGS, &ctrl);
+			ctrl &= ~PCI_MSI_FLAGS_ENABLE;
+			pci_write_config_word(pdev, pdev->msi_cap + PCI_MSI_FLAGS, ctrl);
+		}
+
+		free_irq(pci_irq_vector(pdev, 0), tt_dev);
+		pci_free_irq_vectors(pdev);
 		tt_dev->interrupt_enabled = false;
 	}
 }

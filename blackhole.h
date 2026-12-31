@@ -53,6 +53,13 @@ struct blackhole_device {
 #define tt_dev_to_bh_dev(ttdev) \
 	container_of((ttdev), struct blackhole_device, tt)
 
+// The vector HDMA completions use. A host may grant only one, as x86 does without
+// interrupt remapping; they then share vector 0 with firmware.
+static inline unsigned int blackhole_dma_vector(const struct blackhole_device *bh)
+{
+	return bh->tt.interrupt_vectors > BH_HDMA_MSI_VECTOR ? BH_HDMA_MSI_VECTOR : 0;
+}
+
 int blackhole_configure_tlb_2M(struct blackhole_device *bh, int tlb,
 			       struct tenstorrent_noc_tlb_config *config);
 bool blackhole_detect_pcie_noc_x(struct blackhole_device *bh, u32 *noc_x);

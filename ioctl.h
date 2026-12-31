@@ -697,10 +697,8 @@ struct tenstorrent_read_events {
  * Returns:
  * - -EOPNOTSUPP: the device is not a Blackhole, its firmware is not running
  *   (perhaps only not yet, soon after a reset) or does not leave an HDMA channel
- *   to the driver (that takes 19.18.0 or newer), or the driver did not get the
- *   interrupt vector that DMA completions need.
- *   Vectors are assigned when the driver binds to the device, so after an
- *   in-place update from older firmware the driver must be reloaded.
+ *   to the driver (that takes 19.18.0 or newer), or the driver did not get an MSI
+ *   interrupt, which DMA completions need.
  * - -ENOSPC: fewer than nine 2 MiB windows are free. None are taken.
  * - -EINVAL: @argsz is too small, or @flags is not 0.
  * - -E2BIG: @argsz covers non-zero bytes past the end of the struct as this

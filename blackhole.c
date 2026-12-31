@@ -926,15 +926,17 @@ static void blackhole_interrupt(struct tenstorrent_device *tt_dev, unsigned int 
 {
 	struct blackhole_device *bh = tt_dev_to_bh_dev(tt_dev);
 
-	if (vector == BH_HDMA_MSI_VECTOR) {
+	// On a shared vector, one interrupt can stand for both sources, so always
+	// check both.
+	if (vector == blackhole_dma_vector(bh))
 		bh_dma_interrupt(bh);
-		return;
+
+	if (vector == 0) {
+		fw_log_interrupt(&tt_dev->fw_log);
+
+		if (READ_ONCE(bh->events_enabled))
+			mod_delayed_work(system_unbound_wq, &bh->events_work, 0);
 	}
-
-	fw_log_interrupt(&tt_dev->fw_log);
-
-	if (READ_ONCE(bh->events_enabled))
-		mod_delayed_work(system_unbound_wq, &bh->events_work, 0);
 }
 
 static bool blackhole_reset(struct tenstorrent_device *tt_dev, u32 reset_flag)
@@ -1299,8 +1301,9 @@ bool blackhole_dma_supported(struct blackhole_device *bh)
 {
 	bool leaves;
 
-	// Completions do not share firmware's vector.
-	return bh->tt.interrupt_vectors > BH_HDMA_MSI_VECTOR &&
+	// The engine signals completion by writing the MSI itself, which doesn't
+	// work for MSI-X or INTx.
+	return bh->tt.pdev->msi_enabled &&
 	       blackhole_fw_leaves_hdma_channel(bh, &leaves) == 0 && leaves;
 }
 

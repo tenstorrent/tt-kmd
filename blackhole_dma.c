@@ -348,14 +348,16 @@ static void dma_start_locked(struct blackhole_device *bh)
 	bytes = dma_build_chain_locked(bh, req);
 
 	// The MSI's address and data can change with its affinity, so take
-	// them fresh. Multi-message MSI puts the vector in the low data bits.
+	// them fresh. If firmware's MSIs on a shared vector complete such a move
+	// while the chain runs, the chain's own MSI can get lost; dma_work() then
+	// finds it finished. Multi-message MSI puts the vector in the low data bits.
 	get_cached_msi_msg(bh->tt.irq_base, &msg);
 
 	hdma_write(bh, HDMA_MSI_STOP_LOW, msg.address_lo);
 	hdma_write(bh, HDMA_MSI_STOP_HIGH, msg.address_hi);
 	hdma_write(bh, HDMA_MSI_ABORT_LOW, msg.address_lo);
 	hdma_write(bh, HDMA_MSI_ABORT_HIGH, msg.address_hi);
-	hdma_write(bh, HDMA_MSI_MSGD, msg.data | BH_HDMA_MSI_VECTOR);
+	hdma_write(bh, HDMA_MSI_MSGD, msg.data | blackhole_dma_vector(bh));
 
 	hdma_write(bh, HDMA_LLP_LOW, lower_32_bits(dma->list_axi));
 	hdma_write(bh, HDMA_LLP_HIGH, upper_32_bits(dma->list_axi));

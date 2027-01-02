@@ -301,16 +301,19 @@ static void unpin_user_pages_dirty_lock(struct page **pages, unsigned long npage
 // These are the mmap offsets for various resources. In the user-kernel
 // interface they are dynamic (TENSTORRENT_IOCTL_QUERY_MAPPINGS and
 // TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF), but they are actually hard-coded.
-#define MMAP_OFFSET_RESOURCE0_UC	(U64_C(0) << 36)
-#define MMAP_OFFSET_RESOURCE0_WC	(U64_C(1) << 36)
-#define MMAP_OFFSET_RESOURCE1_UC	(U64_C(2) << 36)
-#define MMAP_OFFSET_RESOURCE1_WC	(U64_C(3) << 36)
-#define MMAP_OFFSET_RESOURCE2_UC	(U64_C(4) << 36)
-#define MMAP_OFFSET_RESOURCE2_WC	(U64_C(5) << 36)
-#define MMAP_OFFSET_TLB_UC		(U64_C(6) << 36)
-#define MMAP_OFFSET_TLB_WC		(U64_C(7) << 36)
+// Each slot is 1 TiB (1 << 40), large enough for 512 GiB BARs (e.g. Quasar
+// BAR4) while keeping all 8 slots below MMAP_OFFSET_DMA_BUF (15 TiB on 4K
+// pages) and within the 32-bit vm_pgoff limit (16 TiB on 4K pages).
+#define MMAP_OFFSET_RESOURCE0_UC	(U64_C(0) << 40)
+#define MMAP_OFFSET_RESOURCE0_WC	(U64_C(1) << 40)
+#define MMAP_OFFSET_RESOURCE1_UC	(U64_C(2) << 40)
+#define MMAP_OFFSET_RESOURCE1_WC	(U64_C(3) << 40)
+#define MMAP_OFFSET_RESOURCE2_UC	(U64_C(4) << 40)
+#define MMAP_OFFSET_RESOURCE2_WC	(U64_C(5) << 40)
+#define MMAP_OFFSET_TLB_UC		(U64_C(6) << 40)
+#define MMAP_OFFSET_TLB_WC		(U64_C(7) << 40)
 
-#define MMAP_RESOURCE_SIZE (U64_C(1) << 36)
+#define MMAP_RESOURCE_SIZE (U64_C(1) << 40)
 
 // tenstorrent_allocate_dma_buf_in.buf_index is u8 so that sets a limit of
 // U8_MAX DMA buffers per fd. 32-bit mmap offsets are divided by PAGE_SIZE,
@@ -318,6 +321,16 @@ static void unpin_user_pages_dirty_lock(struct page **pages, unsigned long npage
 #define MMAP_OFFSET_DMA_BUF		((u64)(PAGE_SIZE-U8_MAX-1) << 32)
 
 #define MMAP_SIZE_DMA_BUF (U64_C(1) << 32)
+
+static resource_size_t mmap_bar_len(struct pci_dev *pdev, int bar)
+{
+	resource_size_t len = pci_resource_len(pdev, bar);
+
+	if (WARN_ON_ONCE(len > MMAP_RESOURCE_SIZE))
+		return 0;
+
+	return len;
+}
 
 // Clear an outbound iATU slot's bookkeeping without touching the hardware.
 static void release_outbound_iatu_slot(struct tenstorrent_device *tt_dev, int iatu_region)
@@ -474,7 +487,7 @@ long ioctl_query_mappings(struct chardev_private *priv,
 	memset(mappings, 0, sizeof(mappings));
 	next_mapping = mappings;
 
-	resource_len = pci_resource_len(priv->device->pdev, 0);
+	resource_len = mmap_bar_len(priv->device->pdev, 0);
 	if (resource_len > 0) {
 		next_mapping->mapping_id = TENSTORRENT_MAPPING_RESOURCE0_UC;
 		next_mapping->mapping_base = MMAP_OFFSET_RESOURCE0_UC;
@@ -487,7 +500,7 @@ long ioctl_query_mappings(struct chardev_private *priv,
 		next_mapping++;
 	}
 
-	resource_len = pci_resource_len(priv->device->pdev, 2);
+	resource_len = mmap_bar_len(priv->device->pdev, 2);
 	if (resource_len > 0) {
 		next_mapping->mapping_id = TENSTORRENT_MAPPING_RESOURCE1_UC;
 		next_mapping->mapping_base = MMAP_OFFSET_RESOURCE1_UC;
@@ -500,7 +513,7 @@ long ioctl_query_mappings(struct chardev_private *priv,
 		next_mapping++;
 	}
 
-	resource_len = pci_resource_len(priv->device->pdev, 4);
+	resource_len = mmap_bar_len(priv->device->pdev, 4);
 	if (resource_len > 0) {
 		next_mapping->mapping_id = TENSTORRENT_MAPPING_RESOURCE2_UC;
 		next_mapping->mapping_base = MMAP_OFFSET_RESOURCE2_UC;
@@ -1509,6 +1522,9 @@ static bool vma_target_range(struct vm_area_struct *vma, u64 start, resource_siz
 	unsigned long mapping_len_pg = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 	unsigned long mapping_end_pg = vma->vm_pgoff + mapping_len_pg;
 
+	if (len == 0 || mapping_end_pg < vma->vm_pgoff)
+		return false;
+
 	if (vma->vm_pgoff >= start >> PAGE_SHIFT
 	    && mapping_end_pg <= (start + len) >> PAGE_SHIFT) {
 		vma->vm_pgoff -= start >> PAGE_SHIFT;
@@ -1788,27 +1804,29 @@ int tenstorrent_mmap(struct chardev_private *priv, struct vm_area_struct *vma)
 	// - PCI BAR 0/2/4 write-combining mapping
 	// - DMA buffer mapping
 
-	if (vma_target_range(vma, MMAP_OFFSET_RESOURCE0_UC, pci_resource_len(pdev, 0))) {
+	BUILD_BUG_ON(MMAP_OFFSET_TLB_WC + MMAP_RESOURCE_SIZE > MMAP_OFFSET_DMA_BUF);
+
+	if (vma_target_range(vma, MMAP_OFFSET_RESOURCE0_UC, mmap_bar_len(pdev, 0))) {
 		vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
 		return map_pci_bar(priv, vma, 0, BAR_MAPPING_UC);
 
-	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE0_WC, pci_resource_len(pdev, 0))) {
+	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE0_WC, mmap_bar_len(pdev, 0))) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 		return map_pci_bar(priv, vma, 0, BAR_MAPPING_WC);
 
-	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE1_UC, pci_resource_len(pdev, 2))) {
+	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE1_UC, mmap_bar_len(pdev, 2))) {
 		vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
 		return map_pci_bar(priv, vma, 2, BAR_MAPPING_UC);
 
-	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE1_WC, pci_resource_len(pdev, 2))) {
+	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE1_WC, mmap_bar_len(pdev, 2))) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 		return map_pci_bar(priv, vma, 2, BAR_MAPPING_WC);
 
-	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE2_UC, pci_resource_len(pdev, 4))) {
+	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE2_UC, mmap_bar_len(pdev, 4))) {
 		vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
 		return map_pci_bar(priv, vma, 4, BAR_MAPPING_UC);
 
-	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE2_WC, pci_resource_len(pdev, 4))) {
+	} else if (vma_target_range(vma, MMAP_OFFSET_RESOURCE2_WC, mmap_bar_len(pdev, 4))) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 		return map_pci_bar(priv, vma, 4, BAR_MAPPING_WC);
 
